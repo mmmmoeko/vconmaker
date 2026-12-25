@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react'
 import { ACCEPT_AUDIO, isAudioFile, pickFile, pickProject } from '../lib/openFile'
-import { AdminPanel, CasePanel, Input } from '../share/ShareButton'
-import { loadConfig, updateConfig } from '../share/session'
+import { createCase } from '../share/api'
+import { CasePanel, Input, useAdmin } from '../share/ShareButton'
+import { loadConfig, rememberCase, updateConfig } from '../share/session'
 import { deleteSaved, listSaved, useWorkspace, type SavedEntry } from '../store/persistence'
 import { useProjectStore } from '../store/projectStore'
 import { createProject, openSaved } from '../store/workspace'
@@ -119,9 +120,11 @@ function CreateDialog({ droppedAudio }: { droppedAudio: File | null }) {
   const [audio, setAudio] = useState(droppedAudio)
   const [shared, setShared] = useState(false)
   const [userName, setUserName] = useState(() => loadConfig().userName)
-  const [cases, setCases] = useState(() => loadConfig().cases)
-  const [caseId, setCaseId] = useState(() => loadConfig().cases[0]?.id ?? '')
-  const [newCase, setNewCase] = useState(() => loadConfig().cases.length === 0)
+  const [cases] = useState(() => loadConfig().cases)
+  // 空なら、案件を新しく作る。代表でない人は、参加している案件から選ぶ
+  const [caseId, setCaseId] = useState(() => (loadConfig().adminToken ? '' : (loadConfig().cases[0]?.id ?? '')))
+  const { admin, problem, save, fields } = useAdmin()
+  const [askAdmin, setAskAdmin] = useState(() => !loadConfig().adminToken)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -140,22 +143,34 @@ function CreateDialog({ droppedAudio }: { droppedAudio: File | null }) {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  function requireName(): boolean {
-    if (userName.trim()) return true
-    setError('あなたの名前を入れてください')
-    return false
-  }
+  const name = title.trim() || audio?.name.replace(/\.[^.]+$/, '') || '名称未設定'
 
   async function submit() {
-    const target = shared ? cases.find((c) => c.id === caseId) : undefined
+    let target = shared ? cases.find((c) => c.id === caseId) : undefined
     if (shared) {
-      if (!requireName()) return
-      if (!target) return setError('共有する案件を選んでください')
+      if (!userName.trim()) return setError('あなたの名前を入れてください')
       // 曲が無いまま共有すると、それぞれが曲を読み込んだときに最初のカットが人数分できてしまう
       if (!audio) return setError('ほかの人と作るときは、先に楽曲を選んでください')
     }
+    setError(null)
+    if (shared && !target) {
+      const wrong = problem()
+      if (wrong) {
+        setAskAdmin(true)
+        return setError(wrong)
+      }
+      setBusy(true)
+      try {
+        target = await createCase(admin, name)
+        rememberCase(target)
+        save()
+      } catch (e) {
+        setAskAdmin(true)
+        setBusy(false)
+        return setError(e instanceof Error ? e.message : String(e))
+      }
+    }
     setBusy(true)
-    const name = title.trim() || audio?.name.replace(/\.[^.]+$/, '') || '名称未設定'
     await createProject(name, audio, target ? { ...target, userName: userName.trim() } : null)
   }
 
@@ -247,6 +262,7 @@ function CreateDialog({ droppedAudio }: { droppedAudio: File | null }) {
                   onChange={(e) => setCaseId(e.target.value)}
                   className="field mt-0.5 w-full px-2 py-1.5 text-sm"
                 >
+                  <option value="">新しい案件を作る</option>
                   {cases.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name}
@@ -255,27 +271,20 @@ function CreateDialog({ droppedAudio }: { droppedAudio: File | null }) {
                 </select>
               </label>
             )}
-            {newCase ? (
-              <div>
-                <p className="text-xs text-ink-soft">案件を新しく作る（代表の人だけ）</p>
-                <AdminPanel
-                  requireName={requireName}
-                  onCases={setCases}
-                  onCreated={async (made) => {
-                    setCaseId(made.id)
-                    setNewCase(false)
-                    setError(null)
-                  }}
-                />
-              </div>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setNewCase(true)}
-                className="text-xs text-ink-soft underline underline-offset-2 hover:text-ink"
-              >
-                案件を新しく作る
-              </button>
+            {!caseId && (
+              <>
+                <p className="body-text text-xs text-muted">
+                  案件「{name}」を自動で作ります。招待コードは、始めたあと右上の「共有中」からコピーできます。
+                </p>
+                {askAdmin && (
+                  <div className="space-y-2 border-t border-line pt-3">
+                    <p className="body-text text-xs text-ink-soft">
+                      代表の人だけ、最初に1回入力してください。招待コードをもらった人は、この画面を閉じて「招待コードで参加」から入れます。
+                    </p>
+                    {fields}
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}

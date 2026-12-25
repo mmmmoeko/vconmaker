@@ -374,7 +374,31 @@ export function CasePanel({ onOpened }: { onOpened: () => void }) {
   )
 }
 
-export function AdminPanel({
+/** 代表の接続先。一度つながれば控えておき、次からは入力を省く */
+export function useAdmin() {
+  const [url, setUrl] = useState(() => loadConfig().adminUrl)
+  const [adminToken, setAdminToken] = useState(() => loadConfig().adminToken)
+  const [remember, setRemember] = useState(true)
+  const admin = { url: url.trim(), adminToken: adminToken.trim() }
+  return {
+    admin,
+    problem: () => checkUrl(admin.url) ?? (admin.adminToken ? null : '代表用の合言葉を入れてください'),
+    /** つながったあとに呼ぶ */
+    save: () => updateConfig({ adminUrl: admin.url, adminToken: remember ? admin.adminToken : '' }),
+    fields: (
+      <>
+        <Input label="ウェブアプリ URL" value={url} onChange={setUrl} placeholder="https://script.google.com/macros/s/…/exec" />
+        <Input label="代表用の合言葉" type="password" value={adminToken} onChange={setAdminToken} />
+        <label className="flex items-center gap-2 text-xs text-ink-soft">
+          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+          合言葉をこのブラウザに覚えておく（次から入力不要）
+        </label>
+      </>
+    ),
+  }
+}
+
+function AdminPanel({
   requireName,
   onCases,
   onCreated,
@@ -383,26 +407,24 @@ export function AdminPanel({
   onCases: (cases: Case[]) => void
   onCreated: (made: Case) => Promise<void>
 }) {
-  const [url, setUrl] = useState(() => loadConfig().adminUrl)
-  const [adminToken, setAdminToken] = useState('')
+  const { admin, problem: findProblem, save, fields } = useAdmin()
   const [caseName, setCaseName] = useState('')
   const [managed, setManaged] = useState<Case[] | null>(null)
   const [shown, setShown] = useState<string | null>(null)
   const { busy, error, setError, run } = useTask()
   const title = useProjectStore((s) => s.project.title)
   const cutCount = useProjectStore((s) => s.project.cuts.length)
-  const admin = { url: url.trim(), adminToken: adminToken.trim() }
 
   function connect(e: React.FormEvent) {
     e.preventDefault()
-    const problem = checkUrl(admin.url) ?? (admin.adminToken ? null : '代表用の合言葉を入れてください')
+    const problem = findProblem()
     if (problem) {
       setError(problem)
       return
     }
     void run(async () => {
       setManaged(await listCases(admin))
-      updateConfig({ adminUrl: admin.url })
+      save()
     })
   }
 
@@ -422,8 +444,7 @@ export function AdminPanel({
   if (!managed) {
     return (
       <form onSubmit={connect} className="mt-2 space-y-2">
-        <Input label="ウェブアプリ URL" value={url} onChange={setUrl} placeholder="https://script.google.com/macros/s/…/exec" />
-        <Input label="代表用の合言葉（保存されません）" type="password" value={adminToken} onChange={setAdminToken} />
+        {fields}
         {error && <p className="text-xs text-danger">{error}</p>}
         <button type="submit" className="btn" disabled={busy}>
           {busy ? '接続しています…' : '接続'}

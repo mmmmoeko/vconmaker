@@ -67,8 +67,10 @@ type Config = {
   userName: string
   /** 参加している案件 */
   cases: Case[]
-  /** 代表が設置した機関部分の URL。合言葉は保存しない */
+  /** 代表が設置した機関部分の URL */
   adminUrl: string
+  /** 代表用の合言葉。代表が「覚えておく」を選んだときだけ、そのブラウザに残す */
+  adminToken: string
   /** 旧版の控え。プロジェクト一覧ができる前に、開いたままだった作品 */
   active: { caseId: string; roomId: string } | null
 }
@@ -84,6 +86,7 @@ export function loadConfig(): Config {
     userName: c.userName ?? '',
     cases: Array.isArray(c.cases) ? c.cases : [],
     adminUrl: c.adminUrl ?? '',
+    adminToken: c.adminToken ?? '',
     active: c.active ?? null,
   }
 }
