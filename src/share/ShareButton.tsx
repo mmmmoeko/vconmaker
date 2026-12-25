@@ -5,6 +5,7 @@ import { checkUrl, createCase, listCases, listProjects, resetCaseKey, type Case 
 import { decodeInvite, encodeInvite } from './invite'
 import {
   currentCase,
+  imagesUnsupported,
   joinShared,
   loadConfig,
   rememberCase,
@@ -16,7 +17,7 @@ import {
 
 export default function ShareButton() {
   const [open, setOpen] = useState(false)
-  const { roomId, status, error, members } = useShareStore()
+  const { roomId, status, error, members, sending, receiving } = useShareStore()
 
   const label = !roomId
     ? '共有'
@@ -24,7 +25,11 @@ export default function ShareButton() {
       ? '共有：未接続'
       : status === 'syncing'
         ? '共有：送信中…'
-        : `共有中${members.length ? `・${members.length + 1}人` : ''}`
+        : sending
+          ? `共有：画像を送信中 ${sending}枚`
+          : receiving
+            ? `共有：画像を受信中 ${receiving}枚`
+            : `共有中${members.length ? `・${members.length + 1}人` : ''}`
 
   return (
     <>
@@ -71,8 +76,8 @@ function ShareDialog({ onClose }: { onClose: () => void }) {
         </div>
         {sharing ? <Connected onClose={onClose} /> : <CasePanel onOpened={onClose} />}
         <p className="body-text mt-4 border-t border-line pt-3 text-xs leading-relaxed text-ink-soft">
-          共有されるのは、文字・▲の位置・色・PROJECT 名・fps です。画像と楽曲は共有されず、
-          それぞれの手元だけに残ります。
+          文字・▲の位置・色・画像・PROJECT 名・fps が自動で共有されます。楽曲は共有されないので、
+          それぞれの手元から読み込んでください。
         </p>
       </div>
     </div>
@@ -196,7 +201,7 @@ function ProjectList({ value, onOpened }: { value: Case; onOpened: () => void })
 }
 
 function Connected({ onClose }: { onClose: () => void }) {
-  const { roomId, status, error, members } = useShareStore()
+  const { roomId, status, error, members, sending, receiving, imageError } = useShareStore()
   const [switching, setSwitching] = useState(false)
   const current = currentCase()
   if (!current) return null
@@ -215,6 +220,18 @@ function Connected({ onClose }: { onClose: () => void }) {
           {members.length ? `いま開いている人：${members.map((m) => m.name).join('、')}` : 'ほかに開いている人はいません'}
         </p>
       </div>
+      {imagesUnsupported() && (
+        <p className="text-xs text-danger">
+          画像はまだ共有されません。代表の人が Google 側の Code.gs を新しくすると、自動で共有されます。
+        </p>
+      )}
+      {(sending > 0 || receiving > 0) && (
+        <p className="text-xs text-ink-soft">
+          {sending > 0 && `画像を送信中：残り ${sending} 枚　`}
+          {receiving > 0 && `画像を受信中：残り ${receiving} 枚`}
+        </p>
+      )}
+      {imageError && <p className="text-xs text-danger">画像を共有できていません：{imageError}。自動でやり直します。</p>}
       {status !== 'error' && <InviteCode value={current} />}
       <div className="flex gap-2">
         <button type="button" className="btn text-sm" onClick={() => void syncNow()}>

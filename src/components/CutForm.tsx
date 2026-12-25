@@ -2,6 +2,7 @@ import { useRef } from 'react'
 import { DEFAULT_BG_COLOR, DEFAULT_TEXT_COLOR, MAX_REFS, type Cut, type RefImage } from '../types'
 import { useProjectStore } from '../store/projectStore'
 import { fileToResizedDataUrl } from '../lib/image'
+import { useResolvedImage } from '../lib/sharedImages'
 
 export default function CutForm({ cut, number }: { cut: Cut; number: number }) {
   const updateCut = useProjectStore((s) => s.updateCut)
@@ -37,11 +38,7 @@ export default function CutForm({ cut, number }: { cut: Cut; number: number }) {
           />
           {cut.bgImage ? (
             <div className="flex items-center gap-1.5">
-              <img
-                src={cut.bgImage}
-                alt=""
-                className="h-9 w-16 rounded border border-line object-cover"
-              />
+              <Picture src={cut.bgImage} className="h-9 w-16 rounded border border-line object-cover" />
               <button
                 type="button"
                 onClick={() => updateCut(cut.id, { bgImage: undefined })}
@@ -99,6 +96,15 @@ export default function CutForm({ cut, number }: { cut: Cut; number: number }) {
         </div>
       </Field>
     </div>
+  )
+}
+
+function Picture({ src, className }: { src: string; className: string }) {
+  const url = useResolvedImage(src)
+  return url ? (
+    <img src={url} alt="" className={className} />
+  ) : (
+    <span className={`${className} flex items-center justify-center text-[10px] text-muted`}>受信中…</span>
   )
 }
 
@@ -198,7 +204,7 @@ function RefSlot({
         title={value ? '画像を差し替える' : '画像を選ぶ'}
       >
         {value ? (
-          <img src={value.src} alt="" className="h-full w-full object-cover" />
+          <Picture src={value.src} className="h-full w-full object-cover" />
         ) : (
           <span className="text-[11px] text-muted">＋ 画像</span>
         )}

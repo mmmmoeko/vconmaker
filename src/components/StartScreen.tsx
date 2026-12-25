@@ -31,7 +31,7 @@ export default function StartScreen() {
   async function remove(entry: SavedEntry) {
     const message =
       entry.slot.kind === 'room'
-        ? `「${entry.title}」を一覧から外しますか？ このパソコンにある画像と楽曲の控えは消えます。共有中の内容は残り、案件からまた開けます。`
+        ? `「${entry.title}」を一覧から外しますか？ まだ送れていない編集と、このパソコンにある楽曲の控えは消えます。共有中の内容は残り、案件からまた開けます。`
         : `「${entry.title}」を削除しますか？ 画像と楽曲も消え、元に戻せません。`
     if (!window.confirm(message)) return
     await deleteSaved(entry.slot)

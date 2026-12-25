@@ -1,5 +1,6 @@
 import { unzip, zip, type Unzipped, type Zippable } from 'fflate'
 import type { Cut, Project } from '../types'
+import { resolveImage } from './sharedImages'
 import { download, normalizeProject, safeFileName, scriptCsvBlob } from './projectFile'
 
 /**
@@ -79,7 +80,9 @@ export async function exportProjectPackage(
   const cuts: Cut[] = project.cuts.map((cut, cutIndex) => {
     const no = String(cutIndex + 1).padStart(2, '0')
 
-    const extract = (dataUrl: string, name: string): string => {
+    const extract = (source: string | undefined, name: string): string | undefined => {
+      const dataUrl = source && resolveImage(source)
+      if (!dataUrl) return undefined
       const parsed = parseDataUrl(dataUrl)
       // data URL でないものはそのまま通す（すでにパス参照の場合など）
       if (!parsed) return dataUrl
@@ -90,11 +93,11 @@ export async function exportProjectPackage(
 
     return {
       ...cut,
-      bgImage: cut.bgImage ? extract(cut.bgImage, 'bg') : undefined,
-      refs: cut.refs.map((ref, refIndex) => ({
-        ...ref,
-        src: extract(ref.src, `ref${refIndex + 1}`),
-      })),
+      bgImage: extract(cut.bgImage, 'bg'),
+      refs: cut.refs.flatMap((ref, refIndex) => {
+        const src = extract(ref.src, `ref${refIndex + 1}`)
+        return src ? [{ ...ref, src }] : []
+      }),
     }
   })
 

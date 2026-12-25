@@ -13,7 +13,8 @@ import {
   type Slot,
 } from '../store/persistence'
 import { createProject, syncProject, type Case, type Conflict, type Connection, type Member, type SyncResult } from './api'
-import { diff, initialBase, merge, type Base } from './merge'
+import { createImageSync, type ImageSync } from './images'
+import { diff, initialBase, merge, snapshot, type Base, type Sent } from './merge'
 
 /** 編集が止まってから送るまで */
 const FLUSH_MS = 1500
@@ -26,13 +27,19 @@ type ShareState = {
   error: string | null
   /** 自分以外で、いま開いている人 */
   members: Member[]
+  /** 送受信の途中の画像の枚数 */
+  sending: number
+  receiving: number
+  /** 画像だけがうまくいっていないときの理由 */
+  imageError: string | null
 }
+
+const IDLE = { error: null, members: [], sending: 0, receiving: 0, imageError: null }
 
 export const useShareStore = create<ShareState>(() => ({
   roomId: null,
   status: 'synced',
-  error: null,
-  members: [],
+  ...IDLE,
 }))
 
 type Room = {
@@ -43,6 +50,9 @@ type Room = {
   busy: boolean
   again: boolean
   removed: Map<string, Cut>
+  images: ImageSync
+  /** 機関部分が画像の共有に対応しているか。最初の返事で分かる */
+  canShareImages: boolean
 }
 
 let room: Room | null = null
@@ -100,14 +110,25 @@ export function currentCase(): Case | null {
 // ── 入る・抜ける ─────────────────────────────────────────
 
 function newRoom(id: string, conn: Connection, base: Base, rev: number): Room {
-  return { id, conn, base, rev, busy: false, again: false, removed: new Map() }
+  const images = createImageSync(
+    id,
+    conn,
+    () => (room?.images === images ? useProjectStore.getState().project : null),
+    (sending, receiving) => {
+      if (room?.images === images) useShareStore.setState({ sending, receiving })
+    },
+    () => {
+      if (room?.images === images) scheduleFlush()
+    },
+  )
+  return { id, conn, base, rev, busy: false, again: false, removed: new Map(), images, canShareImages: false }
 }
 
 const syncStateOf = (r: Room) => () => ({ base: r.base, rev: r.rev })
 
 function start(r: Room) {
   room = r
-  useShareStore.setState({ roomId: r.id, status: 'syncing', error: null, members: [] })
+  useShareStore.setState({ roomId: r.id, status: 'syncing', ...IDLE })
   window.clearInterval(pollTimer)
   pollTimer = window.setInterval(() => void syncNow(), POLL_MS)
 }
@@ -116,7 +137,7 @@ function stop() {
   room = null
   window.clearInterval(pollTimer)
   window.clearTimeout(flushTimer)
-  useShareStore.setState({ roomId: null, status: 'synced', error: null, members: [] })
+  useShareStore.setState({ roomId: null, status: 'synced', ...IDLE })
 }
 
 const slotOf = (conn: Connection, id: string): Slot => ({ kind: 'room', id, caseId: conn.id, caseName: conn.name })
@@ -146,20 +167,31 @@ export async function joinShared(conn: Connection, id: string) {
   if (saved.project && state?.base) {
     // 前に開いたことがある。送れていない編集があれば続きから送る
     const r = newRoom(id, conn, state.base, state.rev)
+    await r.images.recognize(saved.project, state.base)
     stop()
     const ready = switchWorkspace(slotOf(conn, id), syncStateOf(r), saved.project, saved.audio)
     start(r)
+    void moveImages(r)
     await Promise.all([ready, syncNow()])
   } else {
     // 初めて。先に中身を受け取り、失敗したら何も切り替えない
     const empty = emptyProject()
     const res = await syncProject(conn, id, 0, [], null)
-    const { project, base } = merge(empty, empty, initialBase(empty), res.rows, new Map())
+    const { project, base } = merge(
+      empty,
+      { project: empty, held: new Set() },
+      initialBase(empty),
+      res.rows,
+      new Map(),
+      () => undefined,
+    )
     const r = newRoom(id, conn, base, res.rev)
+    r.canShareImages = res.images === true
     stop()
     void switchWorkspace(slotOf(conn, id), syncStateOf(r), project)
     start(r)
     useShareStore.setState({ status: 'synced', members: res.members })
+    void moveImages(r)
   }
   const { audioName } = room?.base.meta ?? {}
   if (audioName && !useProjectStore.getState().project.audio) {
@@ -169,8 +201,17 @@ export async function joinShared(conn: Connection, id: string) {
 
 /** 閉じる前に、送れていない編集を送る。つながらなければ待たない（手元に残り、次に開いたとき送られる） */
 async function flushBeforeClose() {
-  if (!room || !diff(useProjectStore.getState().project, room.base).length) return
-  await Promise.race([syncNow(), new Promise((resolve) => window.setTimeout(resolve, 5000))])
+  const r = room
+  if (!r) return
+  const pending = () => diff(useProjectStore.getState().project, r.base, r.images.ref).length > 0
+  const imagesLeft = r.canShareImages && useShareStore.getState().sending > 0
+  if (!pending() && !imagesLeft) return
+  const drain = async () => {
+    if (imagesLeft) await r.images.upload().catch(() => {})
+    await syncNow()
+  }
+  // 画像は時間がかかるので長めに待つ
+  await Promise.race([drain(), new Promise((resolve) => window.setTimeout(resolve, imagesLeft ? 20_000 : 5000))])
 }
 
 /** 別のプロジェクトへ移る前に、共有の送受信を終える */
@@ -196,13 +237,15 @@ export async function syncNow(): Promise<void> {
   }
   window.clearTimeout(flushTimer)
   r.busy = true
-  const { project: sent, selectedId } = useProjectStore.getState()
-  const changes = diff(sent, r.base)
+  const { project, selectedId } = useProjectStore.getState()
+  const sent = snapshot(project, r.images.ref)
+  const changes = diff(project, r.base, r.images.ref)
   if (changes.length) useShareStore.setState({ status: 'syncing' })
   try {
     const res = await syncProject(r.conn, r.id, r.rev, changes, selectedId)
     if (room !== r) return // 待っているあいだに共有から抜けた
     receive(r, sent, res)
+    void moveImages(r)
   } catch (e) {
     // 手元の編集は base との差として残っているので、次の回でまとめて送り直される
     if (room === r) useShareStore.setState({ status: 'error', error: messageOf(e), members: [] })
@@ -215,9 +258,10 @@ export async function syncNow(): Promise<void> {
   }
 }
 
-function receive(r: Room, sent: ReturnType<typeof emptyProject>, res: SyncResult) {
+function receive(r: Room, sent: Sent, res: SyncResult) {
   const now = useProjectStore.getState().project
-  const merged = merge(now, sent, r.base, res.rows, r.removed)
+  const merged = merge(now, sent, r.base, res.rows, r.removed, r.images.ref)
+  r.canShareImages = res.images === true
   r.base = merged.base
   r.rev = res.rev
   if (merged.project !== now) {
@@ -230,6 +274,21 @@ function receive(r: Room, sent: ReturnType<typeof emptyProject>, res: SyncResult
   for (const c of res.conflicts) reportConflict(c)
 }
 
+/** 画像本体の送受信。文字の同期を待たせないよう、別に進める */
+async function moveImages(r: Room) {
+  const jobs = [r.images.download()]
+  if (r.canShareImages) jobs.push(r.images.upload())
+  const results = await Promise.allSettled(jobs)
+  if (room !== r) return
+  const failed = results.find((x) => x.status === 'rejected')
+  useShareStore.setState({ imageError: failed ? messageOf(failed.reason) : null })
+}
+
+/** 機関部分が古く、手元の画像を共有できない */
+export function imagesUnsupported(): boolean {
+  return room !== null && !room.canShareImages && useShareStore.getState().status === 'synced'
+}
+
 const FIELD_LABELS: Record<string, string> = {
   title: 'PROJECT 名',
   fps: 'fps',
@@ -238,6 +297,8 @@ const FIELD_LABELS: Record<string, string> = {
   note: 'メモ文字',
   bgColor: '背景色',
   textColor: '文字色',
+  bgImage: '背景画像',
+  refs: 'reference',
 }
 
 function reportConflict(c: Conflict) {
@@ -246,7 +307,7 @@ function reportConflict(c: Conflict) {
   const { cuts } = useProjectStore.getState().project
   const index = cuts.findIndex((cut) => cut.id === c.id)
   const where = index >= 0 ? `カット ${index + 1} の${label}` : label
-  const was = c.field === 'start' ? '' : `（相手の内容：${String(c.was).slice(0, 80) || '空欄'}）`
+  const was = ['start', 'bgImage', 'refs'].includes(c.field) ? '' : `（相手の内容：${String(c.was).slice(0, 80) || '空欄'}）`
   useProjectStore
     .getState()
     .toast('warn', `${where}が ${c.by || '他の人'} さんの編集と重なり、あなたの内容を残しました${was}`)
@@ -260,6 +321,7 @@ function scheduleFlush() {
 useProjectStore.subscribe((state, prev) => {
   if (!room || applyingRemote) return
   if (state.project !== prev.project || state.selectedId !== prev.selectedId) scheduleFlush()
+  if (state.project.cuts !== prev.project.cuts && room.canShareImages) void moveImages(room)
 
   const audio = state.project.audio
   const expected = room.base.meta.audioDuration

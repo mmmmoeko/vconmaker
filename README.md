@@ -53,7 +53,7 @@ WebCodecs の H.264 エンコーダを使うので **Chrome / Edge / Safari 17+*
 
 ### 同時に編集する（試作）
 
-「共有」から、文字・▲・色を複数人で編集できる。画像と楽曲は共有されない。
+「共有」から、文字・▲・色・画像を複数人で編集できる。画像は案件ごとのGoogleドライブに置かれる。楽曲は共有されない。
 案件ごとに専用のスプレッドシートができ、招待コードを渡した人だけが編集できる。
 使うには、代表の1人が最初に設定する（[sync/SETUP.md](sync/SETUP.md)）。
 
@@ -125,6 +125,7 @@ src/
   store/workspace.ts          プロジェクトを作る・開く・閉じる
   components/StartScreen.tsx  最初の一覧画面と「新しいプロジェクト」
   share/merge.ts              共有の差分計算と取り込み（画面も通信も知らない）
+  share/images.ts             画像本体の送受信
   share/session.ts            共有に入る・抜ける、送受信の間隔
   share/api.ts                スプレッドシート側との通信
   share/invite.ts             招待コードの読み書き

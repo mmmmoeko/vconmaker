@@ -6,7 +6,7 @@ export type Case = { id: string; name: string; url: string; key: string }
 export type Connection = Case & { userName: string }
 export type Member = { id: string; name: string; cutId: string | null }
 export type Conflict = { id: string; field: string; was: unknown; by: string }
-export type SyncResult = { rev: number; rows: RemoteRow[]; conflicts: Conflict[]; members: Member[] }
+export type SyncResult = { rev: number; rows: RemoteRow[]; conflicts: Conflict[]; members: Member[]; images?: boolean }
 
 const TIMEOUT_MS = 40_000
 
@@ -15,6 +15,9 @@ const MESSAGES: Record<string, string> = {
   no_token_set: '代表用の合言葉が未設定か、短すぎます。Code.gs の ADMIN_TOKEN に8文字以上で入れて、デプロイし直してください',
   invalid_invite: '招待コードが使えなくなっています。一覧に戻り、代表の人にもらった新しいコードで参加し直してください',
   case_not_found: '案件のスプレッドシートが見つかりません。削除された可能性があります',
+  image_too_large: '画像が大きすぎて共有できません',
+  bad_image: 'この形式の画像は共有できません',
+  image_not_found: '画像が見つかりません。ドライブから削除された可能性があります',
   project_not_found: '共有の作品が見つかりません。シートが削除された可能性があります',
 }
 
@@ -95,6 +98,16 @@ export async function listProjects(conn: Connection): Promise<{ id: string; titl
 
 export async function createProject(conn: Connection, meta: SharedMeta): Promise<string> {
   return (await callCase<{ id: string }>(conn, { action: 'create', meta })).id
+}
+
+export async function putImage(conn: Connection, hash: string, dataUrl: string): Promise<void> {
+  const [, mime, data] = /^data:([^;,]+);base64,(.*)$/s.exec(dataUrl) ?? []
+  await callCase(conn, { action: 'putImage', hash, mime, data })
+}
+
+export async function getImage(conn: Connection, hash: string): Promise<string> {
+  const { mime, data } = await callCase<{ mime: string; data: string }>(conn, { action: 'getImage', hash })
+  return `data:${mime};base64,${data}`
 }
 
 export function syncProject(

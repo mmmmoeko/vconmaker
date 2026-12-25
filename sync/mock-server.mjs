@@ -59,6 +59,15 @@ export function createBackend(token = 'test-admin') {
     }
   }
   const cache = new Map()
+  const files = new Map()
+  const folder = (id) => ({
+    getId: () => id,
+    createFile: (blob) => {
+      const fileId = randomUUID()
+      files.set(fileId, blob)
+      return { getId: () => fileId }
+    },
+  })
   const properties = new Map()
   const context = vm.createContext({
     SpreadsheetApp: {
@@ -85,12 +94,26 @@ export function createBackend(token = 'test-admin') {
       MimeType: { JSON: 'application/json' },
       createTextOutput: (text) => ({ text, setMimeType() { return this } }),
     },
-    Utilities: { getUuid: () => randomUUID() },
+    DriveApp: {
+      createFolder: () => folder(randomUUID()),
+      getFolderById: folder,
+      getFileById: (id) => {
+        if (!files.has(id)) throw new Error('ファイルがありません')
+        return { getBlob: () => files.get(id) }
+      },
+    },
+    Utilities: {
+      getUuid: () => randomUUID(),
+      base64Decode: (s) => Buffer.from(s, 'base64'),
+      base64Encode: (b) => Buffer.from(b).toString('base64'),
+      newBlob: (bytes, mime) => ({ getBytes: () => bytes, getContentType: () => mime }),
+    },
   })
   vm.runInContext(readFileSync(new URL('./Code.gs', import.meta.url), 'utf8'), context)
   context.ADMIN_TOKEN = token
   return {
     books,
+    files,
     post: (contents) => context.doPost({ postData: { contents } }).text,
     get: () => context.doGet().text,
   }

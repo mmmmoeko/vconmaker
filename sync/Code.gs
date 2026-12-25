@@ -5,6 +5,8 @@
  * ここには作品の中身を置かない。案件ごとに専用のスプレッドシートを自動で作り、
  * 案件の名前・スプレッドシートの ID・招待の鍵だけをスクリプト プロパティに控える。
  *
+ * 画像は案件ごとのドライブのフォルダに置き、シートには目印（中身から作った文字列）だけを書く。
+ *
  * 案件 ＝ スプレッドシート1つ。作品 ＝ その中のシート1枚（シート名は p_作品ID）。
  *   A列 data … 1行ぶんの JSON（最初の __meta__ が作品名と fps、以降がカット）
  *   B列 rev  … その行が最後に変わったときの通し番号
@@ -23,7 +25,10 @@ var CASE_PREFIX = 'case_';
 var PREFIX = 'p_';
 var META_ID = '__meta__';
 var META_FIELDS = ['title', 'fps', 'audioName', 'audioDuration'];
-var CUT_FIELDS = ['start', 'text', 'note', 'bgColor', 'textColor'];
+var CUT_FIELDS = ['start', 'text', 'note', 'bgColor', 'textColor', 'bgImage', 'refs'];
+var IMAGE_SHEET = 'images';
+var IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+var IMAGE_LIMIT = 12 * 1024 * 1024; // base64 の文字数
 var PRESENCE_MS = 40 * 1000;
 var CELL_LIMIT = 49000; // シートの上限は1セル5万文字
 
@@ -47,8 +52,6 @@ function doPost(e) {
       return json({ error: 'unknown_action' });
     }
 
-    // 書き込みと受信を1つのロックの中で済ませる。途中の状態を誰にも見せないため
-    lock.waitLock(20000);
     var info = readCase(body.caseId);
     // 案件が無いのか鍵が違うのかは区別して返さない
     if (!info || String(body.key || '') !== info.key) return json({ error: 'invalid_invite' });
@@ -58,6 +61,13 @@ function doPost(e) {
     } catch (err) {
       return json({ error: 'case_not_found' });
     }
+
+    // 画像の読み書きは時間がかかるので、文字の同期を待たせないようロックの外で行う
+    if (body.action === 'putImage') return json(putImage(book, info, body, lock));
+    if (body.action === 'getImage') return json(getImage(book, body));
+
+    // 書き込みと受信を1つのロックの中で済ませる。途中の状態を誰にも見せないため
+    lock.waitLock(20000);
     if (body.action === 'list') return json({ projects: listProjects(book) });
     if (body.action === 'create') return json(createProject(book, body));
     if (body.action === 'sync') return json(syncProject(book, body));
@@ -114,6 +124,57 @@ function randomId() {
 
 function randomKey() {
   return Utilities.getUuid().replace(/-/g, '');
+}
+
+/* ---------- 画像 ---------- */
+
+function findImage(book, hash) {
+  var sheet = book.getSheetByName(IMAGE_SHEET);
+  if (!sheet || sheet.getLastRow() < 1) return null;
+  var rows = sheet.getRange(1, 1, sheet.getLastRow(), 2).getValues();
+  for (var i = 0; i < rows.length; i++) if (rows[i][0] === '#' + hash) return rows[i][1];
+  return null;
+}
+
+/** 目印は画像の中身から決まるので、同じ画像は1回しか保存されない */
+function putImage(book, info, body, lock) {
+  var hash = String(body.hash || '');
+  var data = String(body.data || '');
+  if (!/^[0-9a-f]{32}$/.test(hash) || IMAGE_TYPES.indexOf(body.mime) < 0) return { error: 'bad_image' };
+  if (data.length > IMAGE_LIMIT) return { error: 'image_too_large' };
+  if (findImage(book, hash)) return { ok: true };
+
+  if (!info.folderId) {
+    lock.waitLock(20000);
+    info = readCase(body.caseId);
+    if (!info.folderId) {
+      info.folderId = DriveApp.createFolder('Vコン共有_' + info.name + '_画像').getId();
+      writeCase(body.caseId, info);
+    }
+    lock.releaseLock();
+  }
+  var blob = Utilities.newBlob(Utilities.base64Decode(data), body.mime, hash);
+  var fileId = DriveApp.getFolderById(info.folderId).createFile(blob).getId();
+
+  // ファイル名での検索は反映が遅れるので、どのファイルかはシートに控える
+  lock.waitLock(20000);
+  var sheet = book.getSheetByName(IMAGE_SHEET) || book.insertSheet(IMAGE_SHEET);
+  var next = sheet.getLastRow() + 1;
+  if (next > sheet.getMaxRows()) sheet.insertRowsAfter(sheet.getMaxRows(), 100);
+  sheet.getRange(next, 1, 1, 2).setValues([['#' + hash, fileId]]);
+  SpreadsheetApp.flush();
+  return { ok: true };
+}
+
+function getImage(book, body) {
+  var fileId = findImage(book, String(body.hash || ''));
+  if (!fileId) return { error: 'image_not_found' };
+  try {
+    var blob = DriveApp.getFileById(fileId).getBlob();
+    return { mime: blob.getContentType(), data: Utilities.base64Encode(blob.getBytes()) };
+  } catch (err) {
+    return { error: 'image_not_found' };
+  }
 }
 
 /* ---------- 作品 ---------- */
@@ -202,6 +263,7 @@ function syncProject(book, body) {
       return r.data.deleted ? { id: r.data.id, deleted: true } : { id: r.data.id, fields: r.data.fields };
     }).concat(missing),
     conflicts: conflicts,
+    images: true, // 画像の共有に対応している版
     members: updatePresence(id, client, body.cutId)
   };
 }

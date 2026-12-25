@@ -1,17 +1,34 @@
-import { DEFAULT_BG_COLOR, DEFAULT_TEXT_COLOR, newCut, type Cut, type Project } from '../types'
+import { DEFAULT_BG_COLOR, DEFAULT_TEXT_COLOR, MAX_REFS, newCut, type Cut, type Project } from '../types'
 import { isColor, toColor, toFps } from '../lib/projectFile'
+import { isHash, toSharedSrc } from '../lib/sharedImages'
 
 /**
  * 共有の差分計算と取り込み。通信も画面も知らない純粋な関数だけを置く。
  *
  * base は「サーバーの最後に知っている内容」。手元と base の差が、まだ送っていない編集になる。
- * 画像（bgImage / refs）は共有の対象外で、常に手元のものを残す。
+ * 画像は中身でなく「目印」（中身から作った文字列）を共有する。目印を送るのは、画像本体を送り終えてから。
  */
 export const META_ID = '__meta__'
 
-const CUT_FIELDS = ['start', 'text', 'note', 'bgColor', 'textColor'] as const
+const CUT_FIELDS = ['start', 'text', 'note', 'bgColor', 'textColor', 'bgImage', 'refs'] as const
 type CutField = (typeof CUT_FIELDS)[number]
-export type SharedCut = Pick<Cut, CutField>
+export type SharedCut = {
+  start: number
+  text: string
+  note: string
+  bgColor: string
+  textColor: string
+  /** 画像の目印。無ければ空 */
+  bgImage: string
+  /** [目印, 説明][] の JSON */
+  refs: string
+}
+
+/** 画像の目印を返す。まだ本体を送り終えていなければ undefined */
+export type ImageRef = (src: string) => string | undefined
+
+/** 送信した瞬間の手元の内容 */
+export type Sent = { project: Project; held: Set<string> }
 
 export type SharedMeta = {
   title: string
@@ -40,12 +57,33 @@ export function sharedMeta(project: Project, base?: Base): SharedMeta {
   }
 }
 
-/** 色コードを打っている途中（#ff など）は、まだ送らない */
-function sendable(field: CutField, value: unknown): boolean {
-  return field === 'bgColor' || field === 'textColor' ? isColor(value) : true
+/** 共有する形にする。まだ送れない項目（送信中の画像、打ちかけの色コード）は undefined */
+function toShared(cut: Cut, ref: ImageRef): { [K in CutField]: SharedCut[K] | undefined } {
+  const refs = cut.refs.map((r) => [ref(r.src), r.caption])
+  return {
+    start: cut.start,
+    text: cut.text,
+    note: cut.note,
+    bgColor: isColor(cut.bgColor) ? cut.bgColor : undefined,
+    textColor: isColor(cut.textColor) ? cut.textColor : undefined,
+    bgImage: cut.bgImage ? ref(cut.bgImage) : '',
+    refs: refs.some(([hash]) => hash === undefined) ? undefined : JSON.stringify(refs),
+  }
 }
 
-export function diff(project: Project, base: Base): Change[] {
+/** 画像の共有ができる前に保存された base には、画像の項目が無い */
+const known = (base: SharedCut): SharedCut => ({ ...base, bgImage: base.bgImage ?? '', refs: base.refs ?? '[]' })
+
+export function snapshot(project: Project, ref: ImageRef): Sent {
+  const held = new Set<string>()
+  for (const cut of project.cuts) {
+    const shared = toShared(cut, ref)
+    for (const f of CUT_FIELDS) if (shared[f] === undefined) held.add(`${cut.id}:${f}`)
+  }
+  return { project, held }
+}
+
+export function diff(project: Project, base: Base, ref: ImageRef): Change[] {
   const changes: Change[] = []
 
   const meta = sharedMeta(project, base)
@@ -58,12 +96,13 @@ export function diff(project: Project, base: Base): Change[] {
   const alive = new Set<string>()
   for (const cut of project.cuts) {
     alive.add(cut.id)
-    const known = base.cuts[cut.id]
+    const before = base.cuts[cut.id] && known(base.cuts[cut.id])
+    const shared = toShared(cut, ref)
     const fields: Record<string, unknown> = {}
     for (const f of CUT_FIELDS) {
-      if ((!known || cut[f] !== known[f]) && sendable(f, cut[f])) fields[f] = cut[f]
+      if (shared[f] !== undefined && shared[f] !== before?.[f]) fields[f] = shared[f]
     }
-    if (!known) changes.push({ id: cut.id, op: 'put', fields })
+    if (!before) changes.push({ id: cut.id, op: 'put', fields })
     else if (Object.keys(fields).length) changes.push({ id: cut.id, op: 'patch', fields })
   }
   for (const id of Object.keys(base.cuts)) {
@@ -80,7 +119,33 @@ function readCut(fields: Record<string, unknown>): SharedCut {
     note: typeof fields.note === 'string' ? fields.note : '',
     bgColor: toColor(fields.bgColor, DEFAULT_BG_COLOR),
     textColor: toColor(fields.textColor, DEFAULT_TEXT_COLOR),
+    bgImage: typeof fields.bgImage === 'string' && isHash(fields.bgImage) ? fields.bgImage : '',
+    refs: JSON.stringify(readRefs(fields.refs)),
   }
+}
+
+function readRefs(value: unknown): [string, string][] {
+  try {
+    const list = JSON.parse(String(value ?? '[]')) as unknown
+    if (!Array.isArray(list)) return []
+    return list
+      .filter((r): r is [string, unknown] => Array.isArray(r) && isHash(r[0]))
+      .slice(0, MAX_REFS)
+      .map(([hash, caption]) => [hash, typeof caption === 'string' ? caption : ''])
+  } catch {
+    return []
+  }
+}
+
+/** 受け取った値を手元の形に戻す。画像は目印のまま持ち、表示するときに本体を探す */
+function toLocal(remote: SharedCut, fields: readonly CutField[]): Partial<Cut> {
+  const patch: Partial<Cut> = {}
+  for (const f of fields) {
+    if (f === 'bgImage') patch.bgImage = remote.bgImage ? toSharedSrc(remote.bgImage) : undefined
+    else if (f === 'refs') patch.refs = readRefs(remote.refs).map(([h, caption]) => ({ src: toSharedSrc(h), caption }))
+    else Object.assign(patch, { [f]: remote[f] })
+  }
+  return patch
 }
 
 function readMeta(fields: Record<string, unknown>): SharedMeta {
@@ -100,11 +165,12 @@ function readMeta(fields: Record<string, unknown>): SharedMeta {
  */
 export function merge(
   now: Project,
-  sent: Project,
+  { project: sent, held }: Sent,
   base: Base,
   rows: RemoteRow[],
   /** 他の人に消されたカット。復活したときに手元の画像を戻すために控える */
   removed: Map<string, Cut>,
+  ref: ImageRef,
 ): { project: Project; base: Base } {
   const nextBase: Base = { meta: base.meta, cuts: { ...base.cuts } }
   const sentCuts = new Map(sent.cuts.map((c) => [c.id, c]))
@@ -136,28 +202,29 @@ export function merge(
     }
 
     const remote = readCut(row.fields ?? {})
-    const before = base.cuts[row.id]
+    // 画像に対応する前に作られた行には項目が無い。無いことを「画像を外した」と取り違えない
+    const present = CUT_FIELDS.filter((f) => row.fields && f in row.fields)
     nextBase.cuts[row.id] = remote
 
     if (!mine) {
       // 送ったあとに手元で消したものは戻さない。次の送信で削除として届く
       if (sentCut) continue
       const kept = removed.get(row.id)
-      cuts.set(row.id, { ...(kept ?? newCut(row.id, 0)), ...remote })
+      // 控えのうち、まだ送れていない項目（送信中の画像など）は手元のものを残す。次の送信で相手にも届く
+      const unsent = kept && toShared(kept, ref)
+      const fields = present.filter((f) => !unsent || unsent[f] !== undefined)
+      cuts.set(row.id, { ...(kept ?? newCut(row.id, 0)), ...toLocal(remote, fields) })
       changed = true
       continue
     }
     if (!sentCut) continue
 
-    const patch: Partial<SharedCut> = {}
-    for (const f of CUT_FIELDS) {
-      const heldBack = before && mine[f] !== before[f] && !sendable(f, mine[f])
-      if (mine[f] === sentCut[f] && !heldBack && mine[f] !== remote[f]) {
-        Object.assign(patch, { [f]: remote[f] })
-      }
-    }
-    if (Object.keys(patch).length) {
-      cuts.set(row.id, { ...mine, ...patch })
+    const shared = toShared(mine, ref)
+    const accept = present.filter(
+      (f) => mine[f] === sentCut[f] && !held.has(`${row.id}:${f}`) && shared[f] !== remote[f],
+    )
+    if (accept.length) {
+      cuts.set(row.id, { ...mine, ...toLocal(remote, accept) })
       changed = true
     }
   }

@@ -124,9 +124,23 @@ export async function deleteSaved(target: Slot): Promise<void> {
   const tx = db.transaction(STORE, 'readwrite')
   void tx.store.delete(projectKey(target))
   void tx.store.delete(audioKey(target))
+  if (target.kind === 'room') {
+    void tx.store.delete(IDBKeyRange.bound(imageKey(target.id, ''), imageKey(target.id, '\uffff')))
+  }
   const index = ((await tx.store.get(KEY_INDEX)) ?? []) as SavedEntry[]
   void tx.store.put(index.filter((e) => projectKey(e.slot) !== projectKey(target)), KEY_INDEX)
   await tx.done
+}
+
+const imageKey = (roomId: string, hash: string) => `room-image:${roomId}:${hash}`
+
+/** 共有で受け取った画像の控え。次に開いたとき受信し直さずに済む */
+export async function loadRoomImage(roomId: string, hash: string): Promise<string | undefined> {
+  return (await getDb()).get(STORE, imageKey(roomId, hash)) as Promise<string | undefined>
+}
+
+export async function saveRoomImage(roomId: string, hash: string, dataUrl: string): Promise<void> {
+  await (await getDb()).put(STORE, dataUrl, imageKey(roomId, hash))
 }
 
 export type Saved = { project: Project | null; audio: Blob | null; sync: unknown }

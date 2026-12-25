@@ -4,6 +4,7 @@ import { exportScriptCsv, safeFileName } from '../lib/projectFile'
 import { exportProjectPackage, PACKAGE_EXT } from '../lib/projectPackage'
 import { exportMp4 } from '../lib/exportVideo'
 import { chooseSaveDestination } from '../lib/saveFile'
+import { countMissingImages } from '../lib/sharedImages'
 import { pickProject } from '../lib/openFile'
 import { goHome } from '../store/workspace'
 import ShareButton from '../share/ShareButton'
@@ -31,6 +32,8 @@ export default function TopBar() {
       store.toast('error', '楽曲を読み込んでから書き出してください')
       return
     }
+
+    if (!confirmMissingImages()) return
 
     // いきなり書き出しを始めず、まず保存先を決めてもらう（キャンセルなら何もしない）
     const dest = await chooseSaveDestination(
@@ -60,6 +63,7 @@ export default function TopBar() {
   async function handleExportPackage() {
     const store = useProjectStore.getState()
     setMenuOpen(false)
+    if (!confirmMissingImages()) return
     setPackaging(true)
     try {
       await exportProjectPackage(store.project, store.audioBlob)
@@ -172,6 +176,15 @@ export default function TopBar() {
         </div>
       </div>
     </header>
+  )
+}
+
+/** 共有の画像がそろわないまま書き出して、抜けに気づかないのを防ぐ */
+function confirmMissingImages(): boolean {
+  const missing = countMissingImages(useProjectStore.getState().project)
+  return (
+    missing === 0 ||
+    window.confirm(`まだ届いていない画像が ${missing} 枚あります。画像が抜けたまま書き出しますか？`)
   )
 }
 
