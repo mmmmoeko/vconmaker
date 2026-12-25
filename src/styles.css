@@ -1,0 +1,154 @@
+@import 'tailwindcss';
+
+@theme {
+  /* ライトテーマ。白いカードを薄いグレーの上に置き、差し色はミント */
+  --color-app: #eef1f5;
+  --color-surface: #ffffff;
+  --color-subtle: #f6f8fa;
+  --color-line: #e3e9f0;
+  --color-line-strong: #cfd8e3;
+  --color-ink: #22303f;
+  --color-ink-soft: #55677a;
+  --color-muted: #8a99a8;
+  --color-mint-50: #e8f7f3;
+  --color-mint-100: #cdeee6;
+  --color-mint: #7fd3c1;
+  --color-mint-600: #46a894;
+  --color-mint-700: #35897a;
+  --color-danger: #d2695f;
+
+  --radius-card: 12px;
+}
+
+:root {
+  color-scheme: light;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-app);
+  color: var(--color-ink);
+  font-family:
+    'LINE Seed JP', 'Hiragino Sans', 'Hiragino Kaku Gothic ProN', 'Noto Sans JP', system-ui,
+    -apple-system, 'Segoe UI', sans-serif;
+  /* LINE Seed は 400 だと画面が締まらないので、UI 全体を 700 を基準にする */
+  font-weight: 700;
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior: none;
+}
+
+/* タイムコードは等幅で並べないと読み違える */
+.tabular {
+  font-variant-numeric: tabular-nums;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* 長文はさすがに 700 だと重いので、ここだけ通常ウェイトに戻す */
+.body-text {
+  font-weight: 400;
+}
+
+input,
+textarea,
+select,
+button {
+  font: inherit;
+  color: inherit;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--color-muted);
+}
+
+.thin-scroll::-webkit-scrollbar {
+  height: 10px;
+  width: 10px;
+}
+.thin-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.thin-scroll::-webkit-scrollbar-thumb {
+  background: var(--color-line-strong);
+  border-radius: 999px;
+}
+.thin-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--color-muted);
+}
+
+/* 共通の見た目 */
+.card {
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-card);
+}
+
+.field {
+  background: var(--color-surface);
+  border: 1px solid var(--color-line-strong);
+  border-radius: 8px;
+  outline: none;
+  transition:
+    border-color 120ms,
+    box-shadow 120ms;
+}
+.field:focus {
+  border-color: var(--color-mint-600);
+  box-shadow: 0 0 0 3px var(--color-mint-50);
+}
+
+.btn {
+  border-radius: 8px;
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-surface);
+  padding: 0.3rem 0.7rem;
+  transition:
+    background-color 120ms,
+    border-color 120ms,
+    color 120ms;
+}
+.btn:hover:not(:disabled) {
+  background: var(--color-subtle);
+  border-color: var(--color-muted);
+}
+.btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--color-mint);
+  color: #10403a;
+  font-weight: 700;
+  padding: 0.35rem 0.9rem;
+  transition: filter 120ms;
+}
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+.btn-primary:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.fade-in {
+  animation: fade-in 140ms ease-out;
+}
