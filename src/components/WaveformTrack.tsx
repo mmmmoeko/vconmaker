@@ -1,10 +1,11 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
-import { useProjectStore } from '../store/projectStore'
+import { cutEnd, useProjectStore } from '../store/projectStore'
 import { engine } from '../audio/engine'
 import { useTimeSubscription } from '../audio/hooks'
 import { formatTimecode } from '../lib/time'
 import WaveformCanvas from './WaveformCanvas'
 import { Marker, MARKER_LANE } from './Marker'
+import SwitchLanes, { LANES_HEIGHT } from './SwitchLanes'
 
 /** ▲ の右クリックで出すメニュー */
 type MarkerMenu = { cutId: string; x: number; y: number }
@@ -97,6 +98,7 @@ export default function WaveformTrack() {
   }
 
   const hasAudio = duration > 0
+  const selectedIndex = hasAudio ? cuts.findIndex((c) => c.id === selectedId) : -1
 
   // canvas は画面に見えている範囲だけを描く。
   // トラック座標（0..trackWidth）と canvas 内の x を、余白ぶんずらして対応させる。
@@ -165,10 +167,21 @@ export default function WaveformTrack() {
             xEnd={visible.xEnd}
           />
 
+          {selectedIndex >= 0 && (
+            <SwitchLanes
+              cut={cuts[selectedIndex]}
+              end={cutEnd(cuts, selectedIndex, duration)}
+              fps={fps}
+              pxPerSecond={pxPerSecond}
+              originX={EDGE_PAD}
+              timeAtClientX={timeAtClientX}
+            />
+          )}
+
           <div
             ref={playheadRef}
             className="pointer-events-none absolute top-0 z-30 w-px bg-ink"
-            style={{ height: totalHeight, left: 0, willChange: 'transform' }}
+            style={{ height: totalHeight + (selectedIndex >= 0 ? LANES_HEIGHT : 0), left: 0, willChange: 'transform' }}
           >
             <div className="absolute -left-[3px] top-0 h-1.5 w-[7px] bg-ink" />
           </div>

@@ -10,7 +10,10 @@ import {
   type Fps,
   type Project,
   type RefImage,
+  type Switch,
 } from '../types'
+import { newId } from './id'
+import { SWITCH_KINDS, isInside, pickContent, sortSwitches } from './switches'
 import { formatTimecode } from './time'
 
 /**
@@ -50,6 +53,18 @@ export function buildScriptCsv(project: Project): string {
   const rows: string[][] = [['#', 'タイムコード', 'メインテキスト', 'メモテキスト']]
   project.cuts.forEach((cut, i) => {
     rows.push([String(i + 1), formatTimecode(cut.start, project.fps), cut.text, cut.note])
+    // 文字の切り替えは番号なしの行にする。変わらない欄は空、消えるときは（なし）
+    const end = project.cuts[i + 1]?.start ?? Infinity
+    const changes = (cut.switches ?? []).filter(
+      (s) => (s.kind === 'text' || s.kind === 'note') && isInside(cut, end, s.at),
+    )
+    for (const at of new Set(changes.map((s) => s.at))) {
+      const cell = (kind: 'text' | 'note') => {
+        const s = changes.find((c) => c.at === at && c.kind === kind)
+        return s ? s.value[kind] || '（なし）' : ''
+      }
+      rows.push(['', formatTimecode(at, project.fps), cell('text'), cell('note')])
+    }
   })
   return rows.map((r) => r.map(csvCell).join(',')).join('\r\n')
 }
@@ -78,6 +93,40 @@ export function toColor(value: unknown, fallback: string): string {
   return isColor(value) ? value : fallback
 }
 
+function readRefs(list: unknown[]): RefImage[] {
+  return list
+    .filter((r): r is Record<string, unknown> => typeof r === 'object' && r !== null)
+    .map((r) => ({
+      src: typeof r.src === 'string' ? r.src : '',
+      caption: typeof r.caption === 'string' ? r.caption : '',
+    }))
+    .filter((r) => r.src !== '')
+    .slice(0, MAX_REFS)
+}
+
+function readSwitches(list: unknown): Switch[] | undefined {
+  if (!Array.isArray(list) || list.length === 0) return undefined
+  const switches = list.flatMap((raw): Switch[] => {
+    const s = (raw ?? {}) as Record<string, unknown>
+    const kind = SWITCH_KINDS.find((k) => k === s.kind)
+    const at = Number(s.at)
+    if (!kind || !Number.isFinite(at)) return []
+    const v = (s.value ?? {}) as Record<string, unknown>
+    const value = {
+      text: typeof v.text === 'string' ? v.text : '',
+      note: typeof v.note === 'string' ? v.note : '',
+      bgColor: toColor(v.bgColor, DEFAULT_BG_COLOR),
+      bgImage: typeof v.bgImage === 'string' && v.bgImage ? v.bgImage : undefined,
+      textColor: toColor(v.textColor, DEFAULT_TEXT_COLOR),
+      refs: Array.isArray(v.refs) ? readRefs(v.refs) : [],
+    }
+    // 共有の行と対応しているので、保存されていた id は変えない
+    const id = typeof s.id === 'string' && /^[^~]+$/.test(s.id) ? s.id : newId()
+    return [{ id, at: Math.max(0, at), kind, value: pickContent(value, kind) }]
+  })
+  return sortSwitches(switches)
+}
+
 /**
  * 素の JSON を検証して Project にする。壊れていれば例外。
  * 古いバージョン（v1: 画像1枚 / v2: images[]）はここで今の形に移す。
@@ -100,13 +149,7 @@ export function normalizeProject(data: unknown): Project {
 
     let refs: RefImage[] = []
     if (Array.isArray(c.refs)) {
-      refs = c.refs
-        .filter((r): r is Record<string, unknown> => typeof r === 'object' && r !== null)
-        .map((r) => ({
-          src: typeof r.src === 'string' ? r.src : '',
-          caption: typeof r.caption === 'string' ? r.caption : '',
-        }))
-        .filter((r) => r.src !== '')
+      refs = readRefs(c.refs)
     } else if (Array.isArray(c.images)) {
       // v2: images: string[]
       refs = c.images.filter((v): v is string => typeof v === 'string').map((src) => ({ src, caption: '' }))
@@ -127,13 +170,18 @@ export function normalizeProject(data: unknown): Project {
       bgImage: typeof c.bgImage === 'string' ? c.bgImage : undefined,
       textColor: toColor(c.textColor, DEFAULT_TEXT_COLOR),
       refs: refs.slice(0, MAX_REFS),
+      switches: readSwitches(c.switches),
     }
   })
 
   const audioRaw = o.audio as Record<string, unknown> | null | undefined
   const audio =
     audioRaw && typeof audioRaw.fileName === 'string' && Number.isFinite(Number(audioRaw.duration))
-      ? { fileName: audioRaw.fileName, duration: Number(audioRaw.duration) }
+      ? {
+          fileName: audioRaw.fileName,
+          duration: Number(audioRaw.duration),
+          key: typeof audioRaw.key === 'string' ? audioRaw.key : undefined,
+        }
       : null
 
   return {

@@ -1,5 +1,6 @@
 import { create } from 'zustand'
 import type { Project } from '../types'
+import { allContents } from './switches'
 
 /**
  * 共有で受け取った画像。
@@ -35,7 +36,9 @@ export async function hashImage(dataUrl: string): Promise<string> {
 }
 
 export function imageSources(project: Project): string[] {
-  const all = project.cuts.flatMap((c) => [...(c.bgImage ? [c.bgImage] : []), ...c.refs.map((r) => r.src)])
+  const all = project.cuts
+    .flatMap(allContents)
+    .flatMap((c) => [...(c.bgImage ? [c.bgImage] : []), ...(c.refs ?? []).map((r) => r.src)])
   return [...new Set(all)]
 }
 

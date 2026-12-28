@@ -12,6 +12,8 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const vite = await createServer({ root, server: { middlewareMode: true }, appType: 'custom', logLevel: 'error' })
 const { diff, merge, initialBase, snapshot } = await vite.ssrLoadModule('/src/share/merge.ts')
 const { encodeInvite, decodeInvite } = await vite.ssrLoadModule('/src/share/invite.ts')
+const { contentAt, phaseStart, segments } = await vite.ssrLoadModule('/src/lib/switches.ts')
+const { normalizeProject, buildScriptCsv } = await vite.ssrLoadModule('/src/lib/projectFile.ts')
 const { emptyProject, newCut } = await vite.ssrLoadModule('/src/types.ts')
 
 let backend
@@ -37,7 +39,7 @@ class Person {
   send() {
     const sent = snapshot(this.project, this.ref)
     const res = post({
-      ...auth, action: 'sync', project: this.projectId, since: this.rev, changes: diff(sent.project, this.base, this.ref),
+      ...auth, action: 'sync', project: this.projectId, since: this.rev, changes: diff(sent.project, this.base, this.ref, this.outgoing),
       clientId: this.name, name: this.name, cutId: this.cutId,
     })
     assert.equal(res.error, undefined)
@@ -77,6 +79,7 @@ function setup() {
   B.sync()
   return { A, B }
 }
+const sw = (id, at, kind, value) => ({ id, at, kind, value })
 const settle = (...people) => { for (let i = 0; i < 2; i++) people.forEach((p) => p.sync()) }
 // 「画像なし」は、項目が無いのも undefined なのも同じ。保存される形でくらべる
 const saved = (p) => JSON.parse(JSON.stringify(p.project.cuts))
@@ -204,6 +207,106 @@ const tests = {
     const m = merge(A.project, sent, A.base, [row], new Map(), A.ref)
     assert.equal(m.project.cuts[0].bgImage, img)
     assert.equal(m.project.cuts[0].text, '新')
+  },
+  '同じカットの別々の切り替えを同時に足しても、両方残る'() {
+    const { A, B } = setup()
+    A.set('a', { switches: [sw('s1', 0.5, 'text', { text: 'A', textColor: '#111111' })] })
+    B.set('a', { switches: [sw('s2', 1, 'note', { note: 'B' })] })
+    settle(A, B)
+    same(A, B)
+    assert.deepEqual(A.cut('a').switches.map((s) => s.id), ['s1', 's2'])
+    assert.equal(A.cut('a').text, 'イントロ')
+    assert.equal(A.project.cuts.length, 2)
+    assert.deepEqual(diff(A.project, A.base, A.ref), [])
+  },
+  '切り替えを直す・動かす・消すが相手に届く'() {
+    const { A, B } = setup()
+    A.set('a', { switches: [sw('s1', 0.5, 'text', { text: '1', textColor: '#000000' }), sw('s2', 1, 'text', { text: '2', textColor: '#000000' })] })
+    settle(A, B)
+    const [s1, s2] = B.cut('a').switches
+    B.set('a', { switches: [s2, { ...s1, at: 1.5, value: { ...s1.value, text: '直した' } }] })
+    settle(B, A)
+    same(A, B)
+    assert.deepEqual(A.cut('a').switches.map((s) => [s.at, s.value.text]), [[1, '2'], [1.5, '直した']])
+    A.set('a', { switches: undefined })
+    settle(A, B)
+    assert.equal(B.cut('a').switches, undefined)
+    assert.equal(B.cut('a').text, 'イントロ')
+  },
+  '切り替えの画像も、送り終えてから届く'() {
+    const { A, B } = setup()
+    const img = 'data:image/png;base64,AAEC'
+    A.set('a', { switches: [sw('s1', 1, 'bg', { bgColor: '#ffffff', bgImage: img }), sw('s2', 1, 'refs', { refs: [{ src: img, caption: 'x' }] })] })
+    settle(A, B)
+    assert.equal(B.cut('a').switches[0].value.bgImage, undefined)
+    const hash = A.upload(img)
+    settle(A, B)
+    const by = Object.fromEntries(B.cut('a').switches.map((s) => [s.kind, s.value]))
+    assert.equal(by.bg.bgImage, `vcon-image:${hash}`)
+    assert.deepEqual(by.refs.refs, [{ src: `vcon-image:${hash}`, caption: 'x' }])
+    assert.equal(A.cut('a').switches[0].value.bgImage, img)
+  },
+  'カットを消すと切り替えも消え、元に戻すと切り替えごと戻る'() {
+    const { A, B } = setup()
+    A.set('a', { switches: [sw('s1', 1, 'text', { text: '後半', textColor: '#000000' })] })
+    settle(A, B)
+    const kept = A.cut('a')
+    B.set('a', { switches: [...B.cut('a').switches, sw('s9', 1.5, 'note', { note: '未送信' })] })
+    A.remove('a')
+    settle(A, B)
+    assert.equal(B.cut('a'), undefined)
+    assert.equal(A.project.cuts.length + B.project.cuts.length, 2)
+    A.add(kept)
+    settle(A, B)
+    settle(B, A)
+    same(A, B)
+    assert.deepEqual(A.cut('a').switches.map((s) => s.id), ['s1', 's9'])
+  },
+  '消されたカットに足された切り替えは、残らず片づく'() {
+    const { A, B } = setup()
+    B.set('a', { switches: [sw('s1', 1, 'note', { note: 'x' })] })
+    A.remove('a')
+    B.sync()
+    settle(A, B)
+    settle(A, B)
+    same(A, B)
+    assert.equal(A.cut('a'), undefined)
+    assert.deepEqual(Object.keys(A.base.cuts), ['b'])
+    assert.deepEqual(diff(A.project, A.base, A.ref), [])
+  },
+  '時刻ごとの内容と区間は、項目ごとに別々に決まる'() {
+    const cut = { ...newCut('a', 1), text: '1', note: 'メモ', switches: [
+      sw('out', 0.5, 'text', { text: '前' }), sw('s1', 2, 'text', { text: '2', textColor: '#ff0000' }),
+      sw('s2', 3, 'note', { note: '' }), sw('s3', 4, 'text', { text: '', textColor: '#000000' }), sw('over', 6, 'text', { text: '後' }),
+    ] }
+    const at = (t) => { const c = contentAt(cut, t); return [c.text, c.note] }
+    assert.deepEqual([1, 1.9, 2, 3, 4].map(at), [['1', 'メモ'], ['1', 'メモ'], ['2', 'メモ'], ['2', ''], ['', '']])
+    assert.deepEqual([1.5, 2.5, 3.5].map((t) => phaseStart(cut, t)), [1, 2, 3])
+    assert.deepEqual(segments(cut, 5, 'text').map((s) => [s.from, s.to]), [[1, 2], [2, 4], [4, 5]])
+    assert.deepEqual(segments(cut, 5, 'bg').map((s) => [s.from, s.to]), [[1, 5]])
+  },
+  '保存して読み直しても切り替えと楽曲の目印は変わらず、台本にも出る'() {
+    const cut = { ...newCut('a', 1), text: '1', switches: [sw('s1', 2, 'text', { text: '2', textColor: '#ff0000' }), sw('s2', 3, 'note', { note: '' })] }
+    const project = { ...emptyProject(), audio: { fileName: 'x.mp3', duration: 9, key: 'k' }, cuts: [cut] }
+    const again = normalizeProject(JSON.parse(JSON.stringify(project)))
+    assert.deepEqual(JSON.parse(JSON.stringify(again)), JSON.parse(JSON.stringify(project)))
+    assert.deepEqual(buildScriptCsv(project).split('\r\n').slice(1), ['1,00:00:01:00,1,', ',00:00:02:00,2,', ',00:00:03:00,,（なし）'])
+  },
+  '楽曲は送り終えた人のものに替わり、後から入った人にも届く'() {
+    const { A, B } = setup()
+    const song = { audioName: '曲.mp3', audioDuration: 60, audioKey: 'a'.repeat(32) }
+    A.outgoing = song
+    settle(A, B)
+    A.outgoing = null
+    settle(A, B)
+    assert.deepEqual({ ...B.base.meta }, { title: '作品', fps: 24, ...song })
+    assert.deepEqual(diff(A.project, A.base, A.ref), [])
+    const C = new Person('C', A.projectId)
+    C.sync()
+    assert.equal(C.base.meta.audioKey, song.audioKey)
+    const part = { hash: 'b'.repeat(32), mime: 'application/octet-stream', data: 'AAEC' }
+    assert.deepEqual(post({ ...auth, action: 'putImage', ...part }), { ok: true })
+    assert.equal(post({ ...auth, action: 'getImage', hash: part.hash }).data, 'AAEC')
   },
   '他の案件の画像は受け取れず、画像以外は送れない'() {
     const { A } = setup()

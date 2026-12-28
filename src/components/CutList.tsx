@@ -1,9 +1,11 @@
 import { memo, useEffect, useRef, useState } from 'react'
-import type { Cut, Fps } from '../types'
+import { DEFAULT_TEXT_COLOR, type Cut, type Fps } from '../types'
 import { cutEnd, useProjectStore, type FocusRequest } from '../store/projectStore'
 import { engine } from '../audio/engine'
 import { formatTimecode, parseTimecode } from '../lib/time'
-import CutForm from './CutForm'
+import CutForm, { ColorInput } from './CutForm'
+import SwitchList, { showAt } from './SwitchList'
+import { phaseStart } from '../lib/switches'
 import { useShareStore } from '../share/session'
 
 export default function CutList() {
@@ -130,6 +132,12 @@ function RowImpl({ cut, number, fps, end, selected, focusRequest, editors }: Row
     if (selected) liRef.current?.scrollIntoView({ block: 'nearest' })
   }, [selected])
 
+  /** 最初の内容を直すとき、途中の切り替えが出ている位置にいたら頭に戻す */
+  function showFirst() {
+    const t = engine.getTime()
+    if (t < end && phaseStart(cut, t) !== cut.start) showAt(cut.start)
+  }
+
   function commitTime() {
     timeFocused.current = false
     // 触っていないなら書き戻さない。入力欄にいるあいだに他の人が動かした ▲ を元に戻してしまうため
@@ -235,6 +243,11 @@ function RowImpl({ cut, number, fps, end, selected, focusRequest, editors }: Row
               🖼{cut.refs.length}
             </span>
           )}
+          {cut.switches && cut.switches.length > 0 && (
+            <span className="tabular pl-0.5 text-[10px] text-muted" title={`途中の切り替え ${cut.switches.length} か所`}>
+              ⇄{cut.switches.length}
+            </span>
+          )}
         </div>
         </div>
 
@@ -246,21 +259,75 @@ function RowImpl({ cut, number, fps, end, selected, focusRequest, editors }: Row
             ref={textRef}
             value={cut.text}
             rows={selected ? 3 : 1}
-            onFocus={() => selectCut(cut.id)}
+            onFocus={() => {
+              selectCut(cut.id)
+              showFirst()
+            }}
             onChange={(e) => updateCut(cut.id, { text: e.target.value })}
             placeholder={number === 1 ? '例）イントロ 引きの全身' : 'メイン文字'}
             aria-label={`カット ${number} のメイン文字`}
             className="field w-full resize-none px-2 py-1.5 text-[15px] leading-snug"
           />
+          {selected && (
+            <SwitchList
+              cut={cut}
+              number={number}
+              end={end}
+              fps={fps}
+              kind="text"
+              editor={({ value, onChange, label, autoFocus }) => (
+                <>
+                  <textarea
+                    value={value.text ?? ''}
+                    rows={2}
+                    autoFocus={autoFocus}
+                    onChange={(e) => onChange({ text: e.target.value })}
+                    placeholder="空のままなら、文字が消えます"
+                    aria-label={label}
+                    className="field w-full resize-none px-2 py-1 text-[15px] leading-snug"
+                  />
+                  <ColorInput
+                    label={`${label}の色`}
+                    value={value.textColor ?? ''}
+                    fallback={DEFAULT_TEXT_COLOR}
+                    onChange={(textColor) => onChange({ textColor })}
+                  />
+                </>
+              )}
+            />
+          )}
           <textarea
             value={cut.note}
             rows={selected ? 2 : 1}
-            onFocus={() => selectCut(cut.id)}
+            onFocus={() => {
+              selectCut(cut.id)
+              showFirst()
+            }}
             onChange={(e) => updateCut(cut.id, { note: e.target.value })}
             placeholder="メモ文字"
             aria-label={`カット ${number} のメモ文字`}
             className="body-text field w-full resize-none px-2 py-1 text-xs leading-snug text-ink-soft"
           />
+          {selected && (
+            <SwitchList
+              cut={cut}
+              number={number}
+              end={end}
+              fps={fps}
+              kind="note"
+              editor={({ value, onChange, label, autoFocus }) => (
+                <textarea
+                  value={value.note ?? ''}
+                  rows={2}
+                  autoFocus={autoFocus}
+                  onChange={(e) => onChange({ note: e.target.value })}
+                  placeholder="空のままなら、メモが消えます"
+                  aria-label={label}
+                  className="body-text field w-full resize-none px-2 py-1 text-xs leading-snug text-ink-soft"
+                />
+              )}
+            />
+          )}
         </div>
 
         <div className="flex shrink-0 flex-col gap-0.5 pt-0.5">
@@ -285,7 +352,7 @@ function RowImpl({ cut, number, fps, end, selected, focusRequest, editors }: Row
         </div>
       </div>
 
-      {selected && <CutForm cut={cut} number={number} />}
+      {selected && <CutForm cut={cut} number={number} end={end} fps={fps} />}
     </li>
   )
 }

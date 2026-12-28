@@ -1,7 +1,8 @@
 import { create } from 'zustand'
-import { emptyProject, newCut, type Cut, type Fps, type Project } from '../types'
+import { emptyProject, newCut, type Cut, type CutContent, type Fps, type Project, type Switch, type SwitchKind } from '../types'
 import { newId } from '../lib/id'
 import { snapToFrame } from '../lib/time'
+import { contentAt, isInside, pickContent, sortSwitches } from '../lib/switches'
 import { decodePeaks, type Peaks } from '../lib/waveform'
 import { engine } from '../audio/engine'
 
@@ -46,6 +47,13 @@ type Actions = {
   moveCut: (id: string, start: number) => void
   removeCut: (id: string) => void
   duplicateCut: (id: string) => void
+  /** カットの途中に切り替えを足す。足せない位置なら null */
+  addSwitch: (cutId: string, kind: SwitchKind, at: number) => string | null
+  updateSwitch: (cutId: string, id: string, patch: Partial<CutContent>) => void
+  moveSwitch: (cutId: string, id: string, at: number) => void
+  removeSwitch: (cutId: string, id: string) => void
+  /** 1つ前のカットの、最後に出ている内容を写す */
+  copyPrevious: (cutId: string) => void
   selectCut: (id: string | null) => void
   requestFocus: (id: string, field: 'time' | 'text') => void
   consumeFocusRequest: () => void
@@ -90,7 +98,11 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
       project: {
         ...s.project,
         fps,
-        cuts: s.project.cuts.map((c) => ({ ...c, start: snapToFrame(c.start, fps) })),
+        cuts: s.project.cuts.map((c) => ({
+          ...c,
+          start: snapToFrame(c.start, fps),
+          switches: c.switches?.map((s) => ({ ...s, at: snapToFrame(s.at, fps) })),
+        })),
       },
     })),
 
@@ -154,11 +166,15 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
       const src = s.project.cuts.find((c) => c.id === id)
       if (!src) return s
       const duration = s.project.audio?.duration ?? 0
+      const { fps } = s.project
+      const start = snapToFrame(clamp(src.start + 1, 0, duration || src.start + 1), fps)
       const copy: Cut = {
         ...src,
         id: newId(),
         refs: src.refs.map((r) => ({ ...r })),
-        start: snapToFrame(clamp(src.start + 1, 0, duration || src.start + 1), s.project.fps),
+        start,
+        // 複製は別の場所で使うものなので、切り替えも一緒にずらす
+        switches: src.switches?.map((w) => ({ ...w, id: newId(), at: snapToFrame(w.at + start - src.start, fps) })),
       }
       return {
         project: { ...s.project, cuts: sortCuts([...s.project.cuts, copy]) },
@@ -166,6 +182,61 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
         focusRequest: { id: copy.id, field: 'text', nonce: ++focusSeq },
       }
     }),
+
+  addSwitch: (cutId, kind, at) => {
+    const { cuts, fps, audio } = get().project
+    const index = cuts.findIndex((c) => c.id === cutId)
+    const cut = cuts[index]
+    const time = snapToFrame(at, fps)
+    if (!cut || !isInside(cut, cutEnd(cuts, index, audio?.duration ?? 0), time)) return null
+    const switches = cut.switches ?? []
+    const same = switches.find((s) => s.kind === kind && s.at === time)
+    if (same) return same.id
+    const now = contentAt(cut, time)
+    // 文字と画像は新しく入れる前提で空から。色と、一部だけ差し替えることの多い参考画像は引き継ぐ
+    const value = pickContent({ ...now, text: '', note: '', bgImage: undefined }, kind)
+    const id = newId()
+    get().updateCut(cutId, { switches: sortSwitches([...switches, { id, at: time, kind, value }]) })
+    return id
+  },
+
+  updateSwitch: (cutId, id, patch) =>
+    editSwitches(get, cutId, (list) =>
+      list.map((s) => (s.id === id ? { ...s, value: { ...s.value, ...patch } } : s)),
+    ),
+
+  moveSwitch: (cutId, id, at) => {
+    const { cuts, fps, audio } = get().project
+    const index = cuts.findIndex((c) => c.id === cutId)
+    if (index < 0) return
+    const list = cuts[index].switches ?? []
+    const target = list.find((s) => s.id === id)
+    if (!target) return
+    // 同じ項目の前後の切り替えは追い越さない
+    const end = cutEnd(cuts, index, audio?.duration ?? 0)
+    const others = list.filter((s) => s.kind === target.kind && s.id !== id && isInside(cuts[index], end, s.at))
+    const before = Math.max(cuts[index].start, ...others.filter((s) => s.at < target.at).map((s) => s.at))
+    const after = Math.min(end, ...others.filter((s) => s.at > target.at).map((s) => s.at))
+    const lo = Math.round(before * fps) + 1
+    const hi = Math.ceil(after * fps - 1e-6) - 1
+    if (hi < lo) return
+    const next = clamp(Math.round(at * fps), lo, hi) / fps
+    editSwitches(get, cutId, (all) => all.map((s) => (s.id === id ? { ...s, at: next } : s)))
+  },
+
+  removeSwitch: (cutId, id) => editSwitches(get, cutId, (list) => list.filter((s) => s.id !== id)),
+
+  copyPrevious: (cutId) => {
+    const { cuts } = get().project
+    const index = cuts.findIndex((c) => c.id === cutId)
+    if (index < 1) return
+    const { text, note, bgColor, bgImage, textColor, refs } = contentAt(
+      cuts[index - 1],
+      // 次のカットの頭ちょうどの切り替えは出ていないので、含めない
+      cuts[index].start - 1e-6,
+    )
+    get().updateCut(cutId, { text, note, bgColor, bgImage, textColor, refs })
+  },
 
   selectCut: (id) => set({ selectedId: id }),
 
@@ -181,6 +252,11 @@ export const useProjectStore = create<ProjectStore>((set, get) => ({
   toast: (kind, message) => set((s) => ({ toasts: [...s.toasts, { id: ++toastSeq, kind, message }] })),
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
 }))
+
+function editSwitches(get: GetFn, cutId: string, edit: (list: Switch[]) => Switch[]) {
+  const cut = get().project.cuts.find((c) => c.id === cutId)
+  if (cut) get().updateCut(cutId, { switches: sortSwitches(edit(cut.switches ?? [])) })
+}
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.min(Math.max(v, lo), hi)
@@ -198,7 +274,7 @@ async function applyAudio(
   get: GetFn,
   blob: Blob,
   fileName: string,
-  opts: { keepMeta: boolean },
+  opts: { keepMeta: boolean; key?: string },
 ) {
   const load = ++audioLoadSeq
   set({ audioLoading: true })
@@ -224,7 +300,7 @@ async function applyAudio(
   const duration = peaks.duration
 
   // 復元時は記録済みの尺と照合し、明らかに別テイクなら知らせる
-  if (opts.keepMeta && recorded && Math.abs(recorded.duration - duration) > 0.5) {
+  if (opts.keepMeta && opts.key === undefined && recorded && Math.abs(recorded.duration - duration) > 0.5) {
     get().toast(
       'warn',
       `記録された尺（${recorded.duration.toFixed(1)}秒）と読み込んだ音源（${duration.toFixed(1)}秒）が違います。別のテイクかもしれません。`,
@@ -236,13 +312,22 @@ async function applyAudio(
     audioUrl: url,
     peaks,
     audioLoading: false,
-    project: { ...s.project, audio: { fileName, duration } },
+    project: {
+      ...s.project,
+      audio: { fileName, duration, key: opts.key ?? (opts.keepMeta ? recorded?.key : '') },
+    },
   }))
 
   // まっさらな状態で音源を入れたら、0:00 に最初の ▲ を置いて入力欄にフォーカスする
   if (!opts.keepMeta && get().project.cuts.length === 0) {
     get().addCutAt(0, 'text')
   }
+}
+
+/** 共有で届いた楽曲に替える。読めなければ false */
+export async function applySharedAudio(blob: Blob, fileName: string, key: string): Promise<boolean> {
+  await applyAudio(useProjectStore.setState, useProjectStore.getState, blob, fileName, { keepMeta: true, key })
+  return useProjectStore.getState().project.audio?.key === key
 }
 
 // ── Undo / Redo ──────────────────────────────────────────────
@@ -339,7 +424,8 @@ function applyEdit(current: Project, from: Project, to: Project): Project | null
   let changed = false
   const next = { ...current }
 
-  for (const key of ['title', 'fps', 'audio'] as const) {
+  // 楽曲は本体を戻せないので、取り消しの対象にしない
+  for (const key of ['title', 'fps'] as const) {
     if (from[key] !== to[key] && current[key] === from[key]) {
       Object.assign(next, { [key]: to[key] })
       changed = true

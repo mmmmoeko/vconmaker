@@ -8,11 +8,8 @@ export type RefImage = {
 
 export const MAX_REFS = 4
 
-/** カット1つ ＝ 波形上の ▲マーカー1本 */
-export type Cut = {
-  id: string
-  /** 開始時刻（秒）。終わりは「次のカットの start」で決まる（最後は音源の終端） */
-  start: number
+/** Vコン1枚の絵の中身 */
+export type CutContent = {
   /** メイン文字。白枠の中に大きく出る */
   text: string
   /** メモ文字。メイン枠の右に流し込む */
@@ -25,6 +22,28 @@ export type Cut = {
   textColor: string
   /** reference 画像（最大 MAX_REFS 枚） */
   refs: RefImage[]
+}
+
+/** 別々に切り替えられる単位 */
+export type SwitchKind = 'text' | 'bg' | 'refs' | 'note'
+
+/** カットの途中で、1つの項目だけを切り替える */
+export type Switch = {
+  id: string
+  /** 曲の時刻（秒）。カットの頭からの秒数ではない */
+  at: number
+  kind: SwitchKind
+  /** kind に対応する項目だけが入る */
+  value: Partial<CutContent>
+}
+
+/** カット1つ ＝ 波形上の ▲マーカー1本。中身は、カットの頭から出る内容 */
+export type Cut = CutContent & {
+  id: string
+  /** 開始時刻（秒）。終わりは「次のカットの start」で決まる（最後は音源の終端） */
+  start: number
+  /** カットの中の切り替え。常に at の昇順。使っていないカットや古い保存には無い */
+  switches?: Switch[]
 }
 
 export const DEFAULT_BG_COLOR = '#ffffff'
@@ -50,6 +69,11 @@ export const DEFAULT_FPS: Fps = 24
 export type AudioMeta = {
   fileName: string
   duration: number
+  /**
+   * 共有の楽曲と同じものかを見分ける目印。
+   * 空文字は、手元で読み込んだばかりでまだ共有していない曲。無いのは、楽曲を共有できる前の保存。
+   */
+  key?: string
 }
 
 export const PROJECT_VERSION = 3 as const

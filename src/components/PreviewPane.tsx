@@ -1,10 +1,11 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FRAME_HEIGHT, FRAME_WIDTH } from '../types'
 import { activeCutIndex, useProjectStore } from '../store/projectStore'
 import { useDerivedFromTime } from '../audio/hooks'
 import { drawFrame, frameTextContent } from '../lib/frame'
 import { subscribeImages } from '../lib/imageCache'
 import { ensureFontsFor } from '../lib/fonts'
+import { contentAt, phaseStart } from '../lib/switches'
 
 /**
  * プレビューは MP4 書き出しと同じ drawFrame() で描く。
@@ -21,7 +22,9 @@ export default function PreviewPane() {
   const [assetTick, setAssetTick] = useState(0)
 
   const index = useDerivedFromTime((t) => activeCutIndex(cuts, t), [cuts])
-  const cut = index >= 0 ? cuts[index] : null
+  // カットの中の切り替えでも描き直す。変わるのは切り替わった瞬間だけ
+  const at = useDerivedFromTime((t) => (cuts[index] ? phaseStart(cuts[index], t) : 0), [cuts, index])
+  const cut = useMemo(() => (cuts[index] ? contentAt(cuts[index], at) : null), [cuts, index, at])
 
   // 表示できる最大サイズを測る（高さと幅の両方に収める）
   useLayoutEffect(() => {

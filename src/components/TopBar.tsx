@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useProjectStore } from '../store/projectStore'
 import { exportScriptCsv, safeFileName } from '../lib/projectFile'
 import { exportProjectPackage, PACKAGE_EXT } from '../lib/projectPackage'
+import { exportAfterEffects } from '../lib/exportAfterEffects'
 import { exportMp4 } from '../lib/exportVideo'
 import { chooseSaveDestination } from '../lib/saveFile'
 import { countMissingImages } from '../lib/sharedImages'
@@ -80,6 +81,25 @@ export default function TopBar() {
     }
   }
 
+  async function handleExportAfterEffects() {
+    const store = useProjectStore.getState()
+    setMenuOpen(false)
+    if (!confirmMissingImages()) return
+    setPackaging(true)
+    try {
+      await exportAfterEffects(store.project, store.audioBlob)
+      store.toast(
+        'info',
+        'zip を展開して、After Effects の「ファイル > スクリプト > スクリプトファイルを実行」で中の .jsx を選ぶと、aep ができます。' +
+          (store.audioBlob ? '' : '（楽曲は未読み込みなので含まれていません）'),
+      )
+    } catch (e) {
+      store.toast('error', e instanceof Error ? e.message : 'After Effects 用の書き出しに失敗しました')
+    } finally {
+      setPackaging(false)
+    }
+  }
+
   return (
     <header className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b border-line bg-surface px-4 py-2.5">
       <button
@@ -141,6 +161,13 @@ export default function TopBar() {
                   hint={`${PACKAGE_EXT}（楽曲・画像入り）`}
                 >
                   {packaging ? 'まとめています…' : 'プロジェクトを書き出す'}
+                </MenuItem>
+                <MenuItem
+                  onClick={() => void handleExportAfterEffects()}
+                  disabled={cutCount === 0 || packaging}
+                  hint="aep を作る zip"
+                >
+                  After Effects 用に書き出す
                 </MenuItem>
                 <MenuItem
                   onClick={() => {

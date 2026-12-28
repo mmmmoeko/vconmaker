@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { emptyProject, type Cut } from '../types'
-import { clearHistory, setProjectOutsideHistory, useProjectStore } from '../store/projectStore'
+import { applySharedAudio, clearHistory, setProjectOutsideHistory, useProjectStore } from '../store/projectStore'
 import {
   deleteSaved,
   loadSaved,
@@ -13,8 +13,9 @@ import {
   type Slot,
 } from '../store/persistence'
 import { createProject, syncProject, type Case, type Conflict, type Connection, type Member, type SyncResult } from './api'
+import { downloadAudio, uploadAudio } from './audio'
 import { createImageSync, type ImageSync } from './images'
-import { diff, initialBase, merge, snapshot, type Base, type Sent } from './merge'
+import { diff, initialBase, merge, parseSwitchRow, snapshot, type Base, type OutgoingAudio, type Sent } from './merge'
 
 /** 編集が止まってから送るまで */
 const FLUSH_MS = 1500
@@ -32,9 +33,12 @@ type ShareState = {
   receiving: number
   /** 画像だけがうまくいっていないときの理由 */
   imageError: string | null
+  /** 楽曲の送受信の進み具合 */
+  audio: { direction: 'sending' | 'receiving'; done: number; total: number } | null
+  audioError: string | null
 }
 
-const IDLE = { error: null, members: [], sending: 0, receiving: 0, imageError: null }
+const IDLE = { error: null, members: [], sending: 0, receiving: 0, imageError: null, audio: null, audioError: null }
 
 export const useShareStore = create<ShareState>(() => ({
   roomId: null,
@@ -53,6 +57,12 @@ type Room = {
   images: ImageSync
   /** 機関部分が画像の共有に対応しているか。最初の返事で分かる */
   canShareImages: boolean
+  canShareAudio: boolean
+  /** 送り終えて、全員の曲になるのを待っている楽曲 */
+  outgoing: (OutgoingAudio & { blob: Blob }) | null
+  movingAudio: Promise<void> | null
+  /** 再生できなかった曲。何度も受信し直さない */
+  brokenAudio: string | null
 }
 
 let room: Room | null = null
@@ -124,7 +134,21 @@ function newRoom(id: string, conn: Connection, base: Base, rev: number): Room {
       if (room?.images === images) scheduleFlush()
     },
   )
-  return { id, conn, base, rev, busy: false, again: false, removed: new Map(), images, canShareImages: false }
+  return {
+    id,
+    conn,
+    base,
+    rev,
+    busy: false,
+    again: false,
+    removed: new Map(),
+    images,
+    canShareImages: false,
+    canShareAudio: false,
+    outgoing: null,
+    movingAudio: null,
+    brokenAudio: null,
+  }
 }
 
 const syncStateOf = (r: Room) => () => ({ base: r.base, rev: r.rev })
@@ -190,15 +214,17 @@ export async function joinShared(conn: Connection, id: string) {
     )
     const r = newRoom(id, conn, base, res.rev)
     r.canShareImages = res.images === true
+    r.canShareAudio = res.audio === true
     stop()
     void switchWorkspace(slotOf(conn, id), syncStateOf(r), project)
     start(r)
     useShareStore.setState({ status: 'synced', members: res.members })
     void moveImages(r)
+    void moveAudio(r)
   }
   const { audioName } = room?.base.meta ?? {}
-  if (audioName && !useProjectStore.getState().project.audio) {
-    useProjectStore.getState().toast('info', `楽曲は共有されません。「${audioName}」を手元から読み込んでください。`)
+  if (audioName && !room?.canShareAudio && !useProjectStore.getState().project.audio) {
+    useProjectStore.getState().toast('info', `楽曲はまだ共有されません。「${audioName}」を手元から読み込んでください。`)
   }
 }
 
@@ -206,15 +232,16 @@ export async function joinShared(conn: Connection, id: string) {
 async function flushBeforeClose() {
   const r = room
   if (!r) return
-  const pending = () => diff(useProjectStore.getState().project, r.base, r.images.ref).length > 0
-  const imagesLeft = r.canShareImages && useShareStore.getState().sending > 0
-  if (!pending() && !imagesLeft) return
+  const pending = () => diff(useProjectStore.getState().project, r.base, r.images.ref, outgoingOf(r)).length > 0
+  const { sending, audio } = useShareStore.getState()
+  const filesLeft = (r.canShareImages && sending > 0) || audio?.direction === 'sending'
+  if (!pending() && !filesLeft) return
   const drain = async () => {
-    if (imagesLeft) await r.images.upload().catch(() => {})
+    if (filesLeft) await Promise.all([r.images.upload().catch(() => {}), r.movingAudio])
     await syncNow()
   }
-  // 画像は時間がかかるので長めに待つ
-  await Promise.race([drain(), new Promise((resolve) => window.setTimeout(resolve, imagesLeft ? 20_000 : 5000))])
+  // 画像と楽曲は時間がかかるので長めに待つ。間に合わなければ、次に開いたとき続きを送る
+  await Promise.race([drain(), new Promise((resolve) => window.setTimeout(resolve, filesLeft ? 20_000 : 5000))])
 }
 
 /** 別のプロジェクトへ移る前に、共有の送受信を終える */
@@ -242,13 +269,14 @@ export async function syncNow(): Promise<void> {
   r.busy = true
   const { project, selectedId } = useProjectStore.getState()
   const sent = snapshot(project, r.images.ref)
-  const changes = diff(project, r.base, r.images.ref)
+  const changes = diff(project, r.base, r.images.ref, outgoingOf(r))
   if (changes.length) useShareStore.setState({ status: 'syncing' })
   try {
     const res = await syncProject(r.conn, r.id, r.rev, changes, selectedId)
     if (room !== r) return // 待っているあいだに共有から抜けた
     receive(r, sent, res)
     void moveImages(r)
+    void moveAudio(r)
   } catch (e) {
     // 手元の編集は base との差として残っているので、次の回でまとめて送り直される
     if (room === r) useShareStore.setState({ status: 'error', error: messageOf(e), members: [] })
@@ -265,11 +293,20 @@ function receive(r: Room, sent: Sent, res: SyncResult) {
   const now = useProjectStore.getState().project
   const merged = merge(now, sent, r.base, res.rows, r.removed, r.images.ref)
   r.canShareImages = res.images === true
+  r.canShareAudio = res.audio === true
   r.base = merged.base
   r.rev = res.rev
-  if (merged.project !== now) {
+  let { project } = merged
+  if (r.outgoing && r.outgoing.audioKey === r.base.meta.audioKey) {
+    // 送った曲が全員の曲になった
+    if (project.audio && r.outgoing.blob === useProjectStore.getState().audioBlob) {
+      project = { ...project, audio: { ...project.audio, key: r.outgoing.audioKey ?? undefined } }
+    }
+    r.outgoing = null
+  }
+  if (project !== now) {
     applyingRemote = true
-    setProjectOutsideHistory(merged.project)
+    setProjectOutsideHistory(project)
     applyingRemote = false
   }
   if (res.rows.length) scheduleSave()
@@ -285,6 +322,71 @@ async function moveImages(r: Room) {
   if (room !== r) return
   const failed = results.find((x) => x.status === 'rejected')
   useShareStore.setState({ imageError: failed ? messageOf(failed.reason) : null })
+}
+
+function outgoingOf(r: Room): OutgoingAudio | null {
+  if (!r.outgoing) return null
+  const { audioName, audioDuration, audioKey } = r.outgoing
+  return { audioName, audioDuration, audioKey }
+}
+
+/** 手元の楽曲と全員の楽曲をそろえる。失敗しても、次の同期のときにやり直す */
+function moveAudio(r: Room): Promise<void> {
+  r.movingAudio ??= matchAudio(r)
+    .then(
+      () => null,
+      (e: unknown) => messageOf(e),
+    )
+    .then((audioError) => {
+      r.movingAudio = null
+      if (room === r) useShareStore.setState({ audio: null, audioError })
+    })
+  return r.movingAudio
+}
+
+async function matchAudio(r: Room) {
+  while (room === r && r.canShareAudio) {
+    const { project, audioBlob, audioLoading } = useProjectStore.getState()
+    // 読み込み終わると、楽曲の変化としてもう一度呼ばれる
+    if (audioLoading) return
+    const { audioKey, audioName } = r.base.meta
+    const local = project.audio
+    const progress = (direction: 'sending' | 'receiving') => (done: number, total: number) => {
+      if (room === r) useShareStore.setState({ audio: { direction, done, total } })
+    }
+
+    if (audioBlob && local && (local.key === '' || !audioKey)) {
+      if (r.outgoing?.blob === audioBlob) return
+      const key = await uploadAudio(r.conn, audioBlob, progress('sending'))
+      // 送っているあいだに別の曲に替えられたら、そちらを送り直す
+      if (useProjectStore.getState().audioBlob !== audioBlob) continue
+      r.outgoing = { blob: audioBlob, audioKey: key, audioName: local.fileName, audioDuration: local.duration }
+      scheduleFlush()
+      return
+    }
+
+    if (!audioKey || audioKey === r.brokenAudio || (audioBlob && local?.key === audioKey)) return
+    const blob = await downloadAudio(r.conn, audioKey, progress('receiving'))
+    if (room !== r) return
+    const now = useProjectStore.getState()
+    // 受け取っているあいだに、手元か相手側で曲が替わった
+    if (now.audioLoading || now.audioBlob !== audioBlob || r.base.meta.audioKey !== audioKey) continue
+    if (!(await applySharedAudio(blob, audioName ?? '楽曲', audioKey))) {
+      r.brokenAudio = audioKey
+      return
+    }
+    if (audioBlob && local?.key) useProjectStore.getState().toast('info', `楽曲が「${audioName}」に替わりました`)
+  }
+}
+
+/** いま楽曲を読み込むと、他の人の曲も替わるか */
+export function replacesSharedAudio(): boolean {
+  return room !== null && room.canShareAudio && Boolean(room.base.meta.audioKey)
+}
+
+/** 機関部分が古く、楽曲を共有できない */
+export function audioUnsupported(): boolean {
+  return room !== null && !room.canShareAudio && useShareStore.getState().status === 'synced'
 }
 
 /** 機関部分が古く、手元の画像を共有できない */
@@ -308,8 +410,9 @@ function reportConflict(c: Conflict) {
   const label = FIELD_LABELS[c.field]
   if (!label) return
   const { cuts } = useProjectStore.getState().project
-  const index = cuts.findIndex((cut) => cut.id === c.id)
-  const where = index >= 0 ? `カット ${index + 1} の${label}` : label
+  const inner = parseSwitchRow(c.id)
+  const index = cuts.findIndex((cut) => cut.id === (inner?.cutId ?? c.id))
+  const where = index >= 0 ? `カット ${index + 1} の${inner ? '切り替えの' : ''}${label}` : label
   const was = ['start', 'bgImage', 'refs'].includes(c.field) ? '' : `（相手の内容：${String(c.was).slice(0, 80) || '空欄'}）`
   useProjectStore
     .getState()
@@ -325,6 +428,8 @@ useProjectStore.subscribe((state, prev) => {
   if (!room || applyingRemote) return
   if (state.project !== prev.project || state.selectedId !== prev.selectedId) scheduleFlush()
   if (state.project.cuts !== prev.project.cuts && room.canShareImages) void moveImages(room)
+  if (state.audioBlob !== prev.audioBlob) void moveAudio(room)
+  if (room.canShareAudio) return
 
   const audio = state.project.audio
   const expected = room.base.meta.audioDuration
@@ -334,6 +439,12 @@ useProjectStore.subscribe((state, prev) => {
       `読み込んだ楽曲（${audio.duration.toFixed(1)}秒）が、共有を始めた人の曲（${expected.toFixed(1)}秒）と違います。別のテイクかもしれません。`,
     )
   }
+})
+
+// 送っている途中でタブを閉じると、相手には届かない（次に開いたとき送り直される）
+window.addEventListener('beforeunload', (e) => {
+  const { sending, audio } = useShareStore.getState()
+  if (sending > 0 || audio?.direction === 'sending') e.preventDefault()
 })
 
 document.addEventListener('visibilitychange', () => {

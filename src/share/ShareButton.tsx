@@ -4,6 +4,7 @@ import { useWorkspace } from '../store/persistence'
 import { checkUrl, createCase, listCases, listProjects, resetCaseKey, type Case } from './api'
 import { decodeInvite, encodeInvite } from './invite'
 import {
+  audioUnsupported,
   currentCase,
   imagesUnsupported,
   joinShared,
@@ -17,7 +18,7 @@ import {
 
 export default function ShareButton() {
   const [open, setOpen] = useState(false)
-  const { roomId, status, error, members, sending, receiving } = useShareStore()
+  const { roomId, status, error, members, sending, receiving, audio } = useShareStore()
 
   const label = !roomId
     ? '共有'
@@ -25,6 +26,8 @@ export default function ShareButton() {
       ? '共有：未接続'
       : status === 'syncing'
         ? '共有：送信中…'
+        : audio
+          ? `共有：楽曲を${audio.direction === 'sending' ? '送信' : '受信'}中 ${Math.round((audio.done / audio.total) * 100)}%`
         : sending
           ? `共有：画像を送信中 ${sending}枚`
           : receiving
@@ -76,8 +79,8 @@ function ShareDialog({ onClose }: { onClose: () => void }) {
         </div>
         {sharing ? <Connected onClose={onClose} /> : <CasePanel onOpened={onClose} />}
         <p className="body-text mt-4 border-t border-line pt-3 text-xs leading-relaxed text-ink-soft">
-          文字・▲の位置・色・画像・PROJECT 名・fps が自動で共有されます。楽曲は共有されないので、
-          それぞれの手元から読み込んでください。
+          文字・▲と切り替えの位置・色・画像・楽曲・PROJECT 名・fps が自動で共有されます。
+          楽曲を読み込み直すと、全員の楽曲が替わります。
         </p>
       </div>
     </div>
@@ -201,7 +204,7 @@ function ProjectList({ value, onOpened }: { value: Case; onOpened: () => void })
 }
 
 function Connected({ onClose }: { onClose: () => void }) {
-  const { roomId, status, error, members, sending, receiving, imageError } = useShareStore()
+  const { roomId, status, error, members, sending, receiving, imageError, audio, audioError } = useShareStore()
   const [switching, setSwitching] = useState(false)
   const current = currentCase()
   if (!current) return null
@@ -225,6 +228,19 @@ function Connected({ onClose }: { onClose: () => void }) {
           画像はまだ共有されません。代表の人が Google 側の Code.gs を新しくすると、自動で共有されます。
         </p>
       )}
+      {audioUnsupported() && (
+        <p className="text-xs text-danger">
+          楽曲はまだ共有されないので、それぞれ手元から読み込んでください。代表の人が Google 側の Code.gs
+          を新しくすると、自動で共有されます。
+        </p>
+      )}
+      {audio && (
+        <p className="text-xs text-ink-soft">
+          楽曲を{audio.direction === 'sending' ? '送信' : '受信'}中：{audio.done} / {audio.total}
+          {audio.direction === 'sending' && '（終わるまでこのタブを閉じないでください）'}
+        </p>
+      )}
+      {audioError && <p className="text-xs text-danger">楽曲を共有できていません：{audioError}。自動でやり直します。</p>}
       {(sending > 0 || receiving > 0) && (
         <p className="text-xs text-ink-soft">
           {sending > 0 && `画像を送信中：残り ${sending} 枚　`}

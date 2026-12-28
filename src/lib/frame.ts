@@ -1,7 +1,8 @@
-import { FRAME_HEIGHT, FRAME_WIDTH, type Cut, type Fps } from '../types'
+import { FRAME_HEIGHT, FRAME_WIDTH, type Cut, type Fps, type SwitchKind } from '../types'
 import { formatTimecode } from './time'
 import { peekImage } from './imageCache'
 import { FONT_STACK } from './fonts'
+import { allContents } from './switches'
 
 /**
  * Vコン1枚の絵。プレビューも MP4 書き出しもこの関数だけを使うので、
@@ -9,7 +10,7 @@ import { FONT_STACK } from './fonts'
  * 座標はすべて 1920x1080 基準で書き、ctx 側を scale して使う。
  */
 
-const PAGE_BG = '#c9c9c9'
+export const PAGE_BG = '#c9c9c9'
 const PAD = 96
 
 const NUMBER = { x: 48, baseline: 96, size: 68 }
@@ -136,137 +137,213 @@ export type FrameInput = {
   timeOverride?: number
 }
 
+export type FrameBox = { x: number; y: number; w: number; h: number }
+
+export type FrameText = {
+  type: 'text'
+  name: string
+  /** 折り返し済みの行 */
+  lines: string[]
+  x: number
+  /** 1行目の y。baseline の決め方に従う */
+  y: number
+  size: number
+  lineHeight: number
+  weight: number
+  mono?: boolean
+  color: string
+  align: 'left' | 'center'
+  baseline: 'alphabetic' | 'middle' | 'top'
+}
+
+/** Vコン1枚を作っている部品。並び順に重ねて描く */
+export type FrameItem = (
+  | ({ type: 'rect'; name: string; color: string } & FrameBox)
+  | ({ type: 'image'; name: string; src: string } & FrameBox)
+  | FrameText
+) & {
+  /** どの項目と一緒に切り替わるか。番号とタイムコードはカットのあいだ変わらない */
+  part: SwitchKind | 'fixed'
+}
+
+export function frameFont(item: Pick<FrameText, 'weight' | 'size' | 'mono'>): string {
+  return `${item.weight} ${item.size}px ${item.mono ? MONO : SANS}`
+}
+
 /**
- * ctx は 1920x1080 の座標系で描かれる。呼び出し側で ctx.scale() しておくこと。
- * 画像がまだ読み込めていない場合は、その部分だけ空けて描く（読み込み後に再描画される）。
+ * 何をどこに置くかを決める。canvas に描くのも After Effects に渡すのもこの結果を使う。
+ * ctx は文字幅を測るためだけに使う。
  */
-export function drawFrame(ctx: CanvasRenderingContext2D, input: FrameInput) {
+export function layoutFrame(ctx: CanvasRenderingContext2D, input: FrameInput & { cut: Cut }): FrameItem[] {
   const { cut, number, fps } = input
-
-  ctx.save()
-  ctx.fillStyle = PAGE_BG
-  ctx.fillRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT)
-
-  if (!cut) {
-    ctx.restore()
-    return
-  }
+  const items: FrameItem[] = []
+  let part: FrameItem['part'] = 'fixed'
+  type Loose<T> = T extends unknown ? Omit<T, 'part'> : never
+  const add = (...list: Loose<FrameItem>[]) => items.push(...list.map((item) => ({ ...item, part }) as FrameItem))
 
   // ── カットナンバー（左上）
-  ctx.fillStyle = '#111111'
-  ctx.font = `800 ${NUMBER.size}px ${SANS}`
-  ctx.textAlign = 'left'
-  ctx.textBaseline = 'alphabetic'
-  ctx.fillText(`#${number}`, NUMBER.x, NUMBER.baseline)
+  add({
+    type: 'text',
+    name: 'カット番号',
+    lines: [`#${number}`],
+    x: NUMBER.x,
+    y: NUMBER.baseline,
+    size: NUMBER.size,
+    lineHeight: NUMBER.size,
+    weight: 800,
+    color: '#111111',
+    align: 'left',
+    baseline: 'alphabetic',
+  })
 
   // ── タイムコード（上部中央・黒地に白）
-  const tc = formatTimecode(input.timeOverride ?? cut.start, fps)
-  ctx.font = `bold ${TIMECODE.size}px ${MONO}`
-  const tcWidth = ctx.measureText(tc).width + TIMECODE.padX * 2
-  const tcX = (FRAME_WIDTH - tcWidth) / 2
-  ctx.fillStyle = '#000000'
-  ctx.fillRect(tcX, TIMECODE.top, tcWidth, TIMECODE.height)
-  ctx.fillStyle = '#ffffff'
-  ctx.textBaseline = 'middle'
-  ctx.fillText(tc, tcX + TIMECODE.padX, TIMECODE.top + TIMECODE.height / 2 + 1)
-
-  // ── メイン枠（背景色 → 背景画像 → メイン文字）
-  ctx.fillStyle = cut.bgColor || '#ffffff'
-  ctx.fillRect(MAIN.x, MAIN.y, MAIN.w, MAIN.h)
-
-  if (cut.bgImage) {
-    const img = peekImage(cut.bgImage)
-    if (img) {
-      ctx.save()
-      ctx.beginPath()
-      ctx.rect(MAIN.x, MAIN.y, MAIN.w, MAIN.h)
-      ctx.clip()
-      drawContained(ctx, img, img.naturalWidth, img.naturalHeight, MAIN)
-      ctx.restore()
-    }
+  const timecode: FrameText = {
+    type: 'text',
+    name: 'タイムコード',
+    lines: [formatTimecode(input.timeOverride ?? cut.start, fps)],
+    x: 0,
+    y: TIMECODE.top + TIMECODE.height / 2 + 1,
+    size: TIMECODE.size,
+    lineHeight: TIMECODE.size,
+    weight: 700,
+    mono: true,
+    color: '#ffffff',
+    align: 'left',
+    baseline: 'middle',
   }
+  ctx.font = frameFont(timecode)
+  const tcWidth = ctx.measureText(timecode.lines[0]).width + TIMECODE.padX * 2
+  const tcX = (FRAME_WIDTH - tcWidth) / 2
+  timecode.x = tcX + TIMECODE.padX
+  add(
+    { type: 'rect', name: 'タイムコード 地', color: '#000000', x: tcX, y: TIMECODE.top, w: tcWidth, h: TIMECODE.height },
+    timecode,
+  )
 
+  part = 'bg'
+  // ── メイン枠（背景色 → 背景画像 → メイン文字）
+  add({ type: 'rect', name: 'メイン 背景色', color: cut.bgColor || '#ffffff', ...MAIN })
+  if (cut.bgImage) add({ type: 'image', name: 'メイン 画像', src: cut.bgImage, ...MAIN })
+
+  part = 'text'
   if (cut.text) {
     const inner = { w: MAIN.w - 80, h: MAIN.h - 60 }
-    const fitted = fitText(ctx, cut.text, inner, {
+    const { size, lines, lineHeight } = fitText(ctx, cut.text, inner, {
       max: 72,
       min: 20,
       lineHeightRatio: 1.35,
       respectBreaks: true,
     })
-    ctx.fillStyle = cut.textColor || '#000000'
-    // 行組みを測ったときと同じウェイトで描かないと、折り返し位置がずれる
-    ctx.font = `800 ${fitted.size}px ${SANS}`
-    ctx.textAlign = 'center'
-    ctx.textBaseline = 'middle'
-    const blockHeight = fitted.lines.length * fitted.lineHeight
-    let y = MAIN.y + MAIN.h / 2 - blockHeight / 2 + fitted.lineHeight / 2
-    for (const line of fitted.lines) {
-      ctx.fillText(line, MAIN.x + MAIN.w / 2, y)
-      y += fitted.lineHeight
-    }
+    add({
+      type: 'text',
+      name: 'メイン文字',
+      lines,
+      x: MAIN.x + MAIN.w / 2,
+      y: MAIN.y + MAIN.h / 2 - (lines.length * lineHeight) / 2 + lineHeight / 2,
+      size,
+      lineHeight,
+      // 行組みを測ったときと同じウェイトで描かないと、折り返し位置がずれる
+      weight: 800,
+      color: cut.textColor || '#000000',
+      align: 'center',
+      baseline: 'middle',
+    })
   }
 
+  part = 'note'
   // ── メモ文字（メイン枠の右）
   if (cut.note) {
-    const fitted = fitText(ctx, cut.note, MEMO, {
+    const { size, lines, lineHeight } = fitText(ctx, cut.note, MEMO, {
       max: 30,
       min: 13,
       lineHeightRatio: 1.5,
       weight: '700',
     })
-    ctx.fillStyle = '#111111'
-    ctx.font = `700 ${fitted.size}px ${SANS}`
-    ctx.textAlign = 'left'
-    ctx.textBaseline = 'top'
-    let y = MEMO.y
-    for (const line of fitted.lines) {
-      ctx.fillText(line, MEMO.x, y)
-      y += fitted.lineHeight
-    }
+    add({
+      type: 'text',
+      name: 'メモ',
+      lines,
+      x: MEMO.x,
+      y: MEMO.y,
+      size,
+      lineHeight,
+      weight: 700,
+      color: '#111111',
+      align: 'left',
+      baseline: 'top',
+    })
   }
 
+  part = 'refs'
   // ── reference 画像と説明（無ければ何も描かない）
   cut.refs.forEach((ref, i) => {
-    const x = PAD + i * (REF.w + REF.gap)
-    const box = { x, y: REF.y, w: REF.w, h: REF.h }
-
-    ctx.fillStyle = '#ffffff'
-    ctx.fillRect(box.x, box.y, box.w, box.h)
-
-    const img = peekImage(ref.src)
-    if (img) {
-      ctx.save()
-      ctx.beginPath()
-      ctx.rect(box.x, box.y, box.w, box.h)
-      ctx.clip()
-      drawContained(ctx, img, img.naturalWidth, img.naturalHeight, box)
-      ctx.restore()
-    }
-
+    const box = { x: PAD + i * (REF.w + REF.gap), y: REF.y, w: REF.w, h: REF.h }
+    add(
+      { type: 'rect', name: `参考${i + 1} 地`, color: '#ffffff', ...box },
+      { type: 'image', name: `参考${i + 1} 画像`, src: ref.src, ...box },
+    )
     if (ref.caption) {
-      ctx.fillStyle = '#111111'
-      ctx.font = `700 ${CAPTION.size}px ${SANS}`
-      ctx.textAlign = 'left'
-      ctx.textBaseline = 'top'
-      const lines = wrapText(ctx, ref.caption, REF.w).slice(0, CAPTION.maxLines)
-      lines.forEach((line, li) => {
-        ctx.fillText(line, box.x, CAPTION.top + li * CAPTION.lineHeight)
-      })
+      const caption: FrameText = {
+        type: 'text',
+        name: `参考${i + 1} 説明`,
+        lines: [],
+        x: box.x,
+        y: CAPTION.top,
+        size: CAPTION.size,
+        lineHeight: CAPTION.lineHeight,
+        weight: 700,
+        color: '#111111',
+        align: 'left',
+        baseline: 'top',
+      }
+      ctx.font = frameFont(caption)
+      caption.lines = wrapText(ctx, ref.caption, REF.w).slice(0, CAPTION.maxLines)
+      add(caption)
     }
   })
 
+  return items
+}
+
+/**
+ * ctx は 1920x1080 の座標系で描かれる。呼び出し側で ctx.scale() しておくこと。
+ * 画像がまだ読み込めていない場合は、その部分だけ空けて描く（読み込み後に再描画される）。
+ */
+export function drawFrame(ctx: CanvasRenderingContext2D, input: FrameInput) {
+  const { cut } = input
+
+  ctx.save()
+  ctx.fillStyle = PAGE_BG
+  ctx.fillRect(0, 0, FRAME_WIDTH, FRAME_HEIGHT)
+
+  if (cut) {
+    for (const item of layoutFrame(ctx, { ...input, cut })) {
+      if (item.type === 'rect') {
+        ctx.fillStyle = item.color
+        ctx.fillRect(item.x, item.y, item.w, item.h)
+      } else if (item.type === 'image') {
+        const img = peekImage(item.src)
+        if (img) drawContained(ctx, img, img.naturalWidth, img.naturalHeight, item)
+      } else {
+        ctx.fillStyle = item.color
+        ctx.font = frameFont(item)
+        ctx.textAlign = item.align
+        ctx.textBaseline = item.baseline
+        item.lines.forEach((line, i) => ctx.fillText(line, item.x, item.y + i * item.lineHeight))
+      }
+    }
+  }
   ctx.restore()
 }
 
-/** そのカットで描かれる文字を全部あげる（フォントのサブセット先読み用） */
+/** そのカットで描かれる文字を、切り替えの分も含めて全部あげる（フォントのサブセット先読み用） */
 export function frameTextContent(cut: Cut): string {
-  return [cut.text, cut.note, ...cut.refs.map((r) => r.caption)].join('')
+  return allContents(cut)
+    .flatMap((c) => [c.text ?? '', c.note ?? '', ...(c.refs ?? []).map((r) => r.caption)])
+    .join('')
 }
 
-/** そのカットが描画に必要とする画像を全部あげる（書き出し前の先読み用） */
+/** そのカットが描画に必要とする画像を、切り替えの分も含めて全部あげる（書き出し前の先読み用） */
 export function frameImageSources(cut: Cut): string[] {
-  const srcs = cut.refs.map((r) => r.src)
-  if (cut.bgImage) srcs.push(cut.bgImage)
-  return srcs
+  return allContents(cut).flatMap((c) => [...(c.refs ?? []).map((r) => r.src), ...(c.bgImage ? [c.bgImage] : [])])
 }

@@ -6,7 +6,7 @@ export type Case = { id: string; name: string; url: string; key: string }
 export type Connection = Case & { userName: string }
 export type Member = { id: string; name: string; cutId: string | null }
 export type Conflict = { id: string; field: string; was: unknown; by: string }
-export type SyncResult = { rev: number; rows: RemoteRow[]; conflicts: Conflict[]; members: Member[]; images?: boolean }
+export type SyncResult = { rev: number; rows: RemoteRow[]; conflicts: Conflict[]; members: Member[]; images?: boolean; audio?: boolean }
 
 const TIMEOUT_MS = 40_000
 

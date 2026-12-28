@@ -12,6 +12,7 @@ import { FRAME_HEIGHT, FRAME_WIDTH, type Project } from '../types'
 import { drawFrame, frameImageSources, frameTextContent } from './frame'
 import { preloadImages } from './imageCache'
 import { ensureFontsFor } from './fonts'
+import { contentAt } from './switches'
 import { activeCutIndex } from '../store/projectStore'
 import { download, safeFileName } from './projectFile'
 
@@ -86,24 +87,21 @@ export async function exportMp4(
   await output.start()
 
   try {
-    // カットの切り替わりで区切り、長い区間はさらに刻む
-    const boundaries = [0, ...project.cuts.map((c) => c.start).filter((s) => s > 0 && s < duration), duration]
+    // カットとその中の切り替えで区切り、長い区間はさらに刻む
+    const changes = project.cuts.flatMap((c) => [c.start, ...(c.switches ?? []).map((s) => s.at)])
+    const boundaries = [0, ...changes.filter((s) => s > 0 && s < duration), duration]
     const unique = [...new Set(boundaries)].sort((a, b) => a - b)
 
-    let lastDrawnIndex = Number.NaN
     for (let i = 0; i < unique.length - 1; i++) {
       const segStart = unique[i]
       const segEnd = unique[i + 1]
       const index = activeCutIndex(project.cuts, segStart)
 
-      if (index !== lastDrawnIndex) {
-        drawFrame(ctx2d, {
-          cut: index >= 0 ? project.cuts[index] : null,
-          number: index + 1,
-          fps: project.fps,
-        })
-        lastDrawnIndex = index
-      }
+      drawFrame(ctx2d, {
+        cut: index >= 0 ? contentAt(project.cuts[index], segStart) : null,
+        number: index + 1,
+        fps: project.fps,
+      })
 
       for (let t = segStart; t < segEnd - 1e-6; t += MAX_FRAME_SECONDS) {
         const d = Math.min(MAX_FRAME_SECONDS, segEnd - t)

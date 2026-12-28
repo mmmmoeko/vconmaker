@@ -1,0 +1,198 @@
+/**
+ * After Effects の中で動くスクリプト本体。ブラウザでは実行しない。
+ * exportAfterEffects.ts がこのファイルを文字列のまま読み込み、データを渡す呼び出しを付けて .jsx にする。
+ * After Effects の ExtendScript は ES3 相当なので、var と function だけで書く
+ *（let / アロー関数 / JSON / Array.map などは無い）。
+ * 文の終わりには必ずセミコロンを付ける（省くと continue の次の行をラベルと読み違える）。
+ * 三項演算子は入れ子にしない（ExtendScript は解釈を誤る）。
+ */
+function buildInAfterEffects(data) {
+  var warnings = [];
+  var here = $.fileName ? File($.fileName).parent : null;
+
+  function fileAt(path) {
+    return new File(here.fullName + '/' + path);
+  }
+
+  // zip を展開せずに中のスクリプトだけ開いた場合など、素材が隣に無いとき
+  if (data.files.length && (!here || !fileAt(data.files[0]).exists)) {
+    here = Folder.selectDialog('zip を展開したフォルダを選んでください');
+    if (!here) return;
+    if (!fileAt(data.files[0]).exists) {
+      alert('このフォルダには素材が見つかりません。\nzip を展開してから、もう一度実行してください。');
+      return;
+    }
+  }
+
+  // 開いているプロジェクトに変更があれば、ここで After Effects が保存するか聞く
+  if (!app.newProject()) return;
+  var project = app.project;
+
+  function pickFont(names) {
+    for (var i = 0; i < names.length; i++) {
+      if (app.fonts && app.fonts.getFontsByPostScriptName) {
+        var found = app.fonts.getFontsByPostScriptName(names[i]);
+        for (var j = 0; j < found.length; j++) {
+          if (!found[j].isSubstitute) return names[i];
+        }
+      } else {
+        // 2023 以前は一覧が取れないので、設定してみて残るかで判断する
+        var doc = probe.property('ADBE Text Properties').property('ADBE Text Document');
+        var value = doc.value;
+        value.font = names[i];
+        doc.setValue(value);
+        if (doc.value.font === names[i]) return names[i];
+      }
+    }
+    return null;
+  }
+
+  function place(layer, x, y) {
+    layer.property('ADBE Transform Group').property('ADBE Position').setValue([x, y]);
+  }
+
+  function addRect(comp, item) {
+    var layer = comp.layers.addShape();
+    var group = layer.property('ADBE Root Vectors Group').addProperty('ADBE Vector Group');
+    // 追加するたびに前の参照が無効になるので、毎回たどり直す
+    group.property('ADBE Vectors Group').addProperty('ADBE Vector Shape - Rect');
+    group.property('ADBE Vectors Group').addProperty('ADBE Vector Graphic - Fill');
+    var parts = group.property('ADBE Vectors Group');
+    parts.property('ADBE Vector Shape - Rect').property('ADBE Vector Rect Size').setValue([item.w, item.h]);
+    parts.property('ADBE Vector Graphic - Fill').property('ADBE Vector Fill Color').setValue(item.color);
+    place(layer, item.x + item.w / 2, item.y + item.h / 2);
+    return layer;
+  }
+
+  function addImage(comp, item) {
+    var footage = importFile(item.file, item.label);
+    if (!footage) return null;
+    var layer = comp.layers.add(footage);
+    var scale = Math.min(item.w / footage.width, item.h / footage.height) * 100;
+    layer.property('ADBE Transform Group').property('ADBE Scale').setValue([scale, scale]);
+    place(layer, item.x + item.w / 2, item.y + item.h / 2);
+    return layer;
+  }
+
+  function addText(comp, item) {
+    var layer = comp.layers.addText('');
+    var prop = layer.property('ADBE Text Properties').property('ADBE Text Document');
+    var doc = prop.value;
+    // 文字パネルに残っている前回の設定を引き継がせない
+    doc.resetCharStyle();
+    doc.resetParagraphStyle();
+    doc.text = item.lines.join('\r');
+    var font = fonts[item.font];
+    if (font) doc.font = font;
+    doc.fontSize = item.size;
+    doc.applyStroke = false;
+    doc.applyFill = true;
+    doc.fillColor = item.color;
+    doc.tracking = 0;
+    doc.leading = item.lineHeight;
+    doc.justification =
+      item.align === 'center' ? ParagraphJustification.CENTER_JUSTIFY : ParagraphJustification.LEFT_JUSTIFY;
+    prop.setValue(doc);
+    place(layer, item.x, item.y);
+    return layer;
+  }
+
+  var imported = {};
+  function importFile(path, label) {
+    if (imported[path]) return imported[path];
+    try {
+      var item = project.importFile(new ImportOptions(fileAt(path)));
+      item.name = label;
+      item.parentFolder = assets;
+      imported[path] = item;
+      return item;
+    } catch (e) {
+      warnings.push(label + ' を読み込めませんでした');
+      return null;
+    }
+  }
+
+  app.beginUndoGroup('Vコンを読み込む');
+  var saved = null;
+  try {
+    var W = data.width;
+    var H = data.height;
+    var fps = data.fps;
+    var assets = project.items.addFolder('素材');
+    var cutFolder = project.items.addFolder('カット');
+    var main = project.items.addComp(data.name, W, H, 1, data.frames / fps, fps);
+    main.bgColor = data.background;
+
+    var probe = main.layers.addText('A');
+    var fonts = {};
+    for (var key in data.fonts) {
+      if (!data.fonts.hasOwnProperty(key)) continue;
+      fonts[key] = pickFont(data.fonts[key]);
+      if (key !== 'mono' && fonts[key] !== data.fonts[key][0]) var fontReplaced = true;
+    }
+    probe.remove();
+    if (fontReplaced) warnings.push('LINE Seed JP が入っていないため、文字は別のフォントになっています');
+
+    addRect(main, { x: 0, y: 0, w: W, h: H, color: data.background }).name = '背景';
+
+    for (var c = 0; c < data.cuts.length; c++) {
+      var cut = data.cuts[c];
+      var comp = project.items.addComp(cut.name, W, H, 1, cut.frames / fps, fps);
+      comp.parentFolder = cutFolder;
+      comp.bgColor = data.background;
+      for (var i = 0; i < cut.items.length; i++) {
+        var item = cut.items[i];
+        var layer;
+        if (item.type === 'rect') layer = addRect(comp, item);
+        else if (item.type === 'image') layer = addImage(comp, item);
+        else layer = addText(comp, item);
+        if (!layer) continue;
+        layer.name = item.name;
+        if (item.to !== undefined) {
+          layer.inPoint = item.from / fps;
+          layer.outPoint = item.to / fps;
+        }
+      }
+      // カットのコンポを開いたときの時刻を、曲の中での時刻に合わせておく
+      comp.displayStartTime = cut.start / fps;
+      var placed = main.layers.add(comp);
+      placed.startTime = cut.start / fps;
+      // 同じフレームに重なった ▲ は、後のものだけが見える
+      placed.enabled = !cut.hidden;
+    }
+
+    if (data.audio) {
+      var sound = importFile(data.audio.file, data.audio.label);
+      if (sound) {
+        var track = main.layers.add(sound);
+        track.name = '楽曲';
+        track.startTime = 0;
+        track.moveToEnd();
+      }
+    }
+
+    // 同じ名前の aep があっても上書きしない
+    var base = here ? here.fullName + '/' + encodeURIComponent(data.fileName) : null;
+    if (base) {
+      var target = new File(base + '.aep');
+      for (var n = 2; target.exists; n++) target = new File(base + '_' + n + '.aep');
+      try {
+        project.save(target);
+        saved = target.exists ? target : null;
+      } catch (e) {
+        saved = null;
+      }
+    }
+    main.openInViewer();
+  } catch (e) {
+    alert('読み込みの途中で止まりました。\n' + e.toString() + (e.line ? '（' + e.line + '行目）' : ''));
+    return;
+  } finally {
+    app.endUndoGroup();
+  }
+
+  alert(
+    (saved ? 'aep を保存しました。\n' + saved.fsName : '読み込みました。aep はまだ保存されていないので、ファイル > 保存 で保存してください。') +
+      (warnings.length ? '\n\n' + warnings.join('\n') : '')
+  );
+}

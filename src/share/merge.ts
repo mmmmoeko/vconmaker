@@ -1,6 +1,7 @@
-import { DEFAULT_BG_COLOR, DEFAULT_TEXT_COLOR, MAX_REFS, newCut, type Cut, type Project } from '../types'
+import { DEFAULT_BG_COLOR, DEFAULT_TEXT_COLOR, MAX_REFS, newCut, type Cut, type Project, type Switch, type SwitchKind } from '../types'
 import { isColor, toColor, toFps } from '../lib/projectFile'
 import { isHash, toSharedSrc } from '../lib/sharedImages'
+import { pickContent, sortSwitches } from '../lib/switches'
 
 /**
  * 共有の差分計算と取り込み。通信も画面も知らない純粋な関数だけを置く。
@@ -33,10 +34,14 @@ export type Sent = { project: Project; held: Set<string> }
 export type SharedMeta = {
   title: string
   fps: number
-  /** 楽曲そのものは共有しない。同じ曲を読み込んだか照合するための控え */
   audioName: string | null
   audioDuration: number | null
+  /** 楽曲本体の目印（audio.ts）。まだ誰も送っていなければ null */
+  audioKey: string | null
 }
+
+/** 本体を送り終えて、これから全員の曲にするもの */
+export type OutgoingAudio = Pick<SharedMeta, 'audioName' | 'audioDuration' | 'audioKey'>
 
 export type Base = { meta: SharedMeta; cuts: Record<string, SharedCut> }
 
@@ -46,15 +51,65 @@ export type Change =
 
 export type RemoteRow = { id: string; deleted?: boolean; fields?: Record<string, unknown> }
 
-export function sharedMeta(project: Project, base?: Base): SharedMeta {
+export function sharedMeta(project: Project, base?: Base, outgoing?: OutgoingAudio | null): SharedMeta {
   const known = base?.meta.audioName != null
   return {
     title: project.title,
     fps: project.fps,
-    // 最初に登録された曲を基準にし続ける。各自が読み込むたびに入れ替わると照合にならない
+    // 曲が替わるのは、本体を送り終えたとき（outgoing）だけ。それまでは最初に登録された曲を基準にする
     audioName: known ? base.meta.audioName : (project.audio?.fileName ?? null),
     audioDuration: known ? base.meta.audioDuration : (project.audio?.duration ?? null),
+    audioKey: base?.meta.audioKey ?? null,
+    ...outgoing,
   }
+}
+
+// ── カットの中の切り替え ─────────────────────────────────
+// 切り替えも、カットと同じ「1行」として送る（start に切り替わる時刻を入れる）。
+// 同じカットの別の切り替えを2人が同時に直しても両方残り、サーバー側はカットと区別しなくてよい。
+// どのカットの何の切り替えかは、行の名前から分かる。
+
+const switchRowId = (cutId: string, s: Switch) => `~${s.kind}~${s.id}~${cutId}`
+
+export function parseSwitchRow(rowId: string): { kind: SwitchKind; id: string; cutId: string } | null {
+  const m = /^~(text|bg|refs|note)~([^~]+)~(.+)$/s.exec(rowId)
+  return m && { kind: m[1] as SwitchKind, id: m[2], cutId: m[3] }
+}
+
+const NO_REFS: Cut['refs'] = []
+
+/** カットと切り替えを、共有の行と同じ単位に並べる */
+function toRows(cuts: Cut[]): Cut[] {
+  return cuts.flatMap((cut) => [
+    cut,
+    ...(cut.switches ?? []).map((s) => ({ ...newCut(switchRowId(cut.id, s), s.at), refs: NO_REFS, ...s.value })),
+  ])
+}
+
+/** 行から元のカットに組み立てる。変わっていないカットは、手元のものをそのまま返す */
+function fromRows(rows: Map<string, Cut>, touched: Set<string>, now: Cut[]): Cut[] {
+  const before = new Map(now.map((c) => [c.id, c]))
+  const switches = new Map<string, Switch[]>()
+  const changed = new Set<string>()
+  for (const id of touched) changed.add(parseSwitchRow(id)?.cutId ?? id)
+  for (const row of rows.values()) {
+    const s = parseSwitchRow(row.id)
+    if (!s || !changed.has(s.cutId)) continue
+    const list = switches.get(s.cutId) ?? []
+    list.push({ id: s.id, at: row.start, kind: s.kind, value: pickContent(row, s.kind) })
+    switches.set(s.cutId, list)
+  }
+  const cuts: Cut[] = []
+  for (const row of rows.values()) {
+    if (parseSwitchRow(row.id)) continue
+    const mine = before.get(row.id)
+    if (mine && !changed.has(row.id)) cuts.push(mine)
+    else {
+      const list = switches.get(row.id)
+      cuts.push({ ...row, switches: list && sortSwitches(list) })
+    }
+  }
+  return cuts.sort((a, b) => a.start - b.start || a.id.localeCompare(b.id))
 }
 
 /** 共有する形にする。まだ送れない項目（送信中の画像、打ちかけの色コード）は undefined */
@@ -76,25 +131,25 @@ const known = (base: SharedCut): SharedCut => ({ ...base, bgImage: base.bgImage 
 
 export function snapshot(project: Project, ref: ImageRef): Sent {
   const held = new Set<string>()
-  for (const cut of project.cuts) {
+  for (const cut of toRows(project.cuts)) {
     const shared = toShared(cut, ref)
     for (const f of CUT_FIELDS) if (shared[f] === undefined) held.add(`${cut.id}:${f}`)
   }
   return { project, held }
 }
 
-export function diff(project: Project, base: Base, ref: ImageRef): Change[] {
+export function diff(project: Project, base: Base, ref: ImageRef, outgoing?: OutgoingAudio | null): Change[] {
   const changes: Change[] = []
 
-  const meta = sharedMeta(project, base)
+  const meta = sharedMeta(project, base, outgoing)
   const metaPatch: Record<string, unknown> = {}
   for (const f of Object.keys(meta) as (keyof SharedMeta)[]) {
-    if (meta[f] !== base.meta[f]) metaPatch[f] = meta[f]
+    if (meta[f] !== (base.meta[f] ?? null)) metaPatch[f] = meta[f]
   }
   if (Object.keys(metaPatch).length) changes.push({ id: META_ID, op: 'patch', fields: metaPatch })
 
   const alive = new Set<string>()
-  for (const cut of project.cuts) {
+  for (const cut of toRows(project.cuts)) {
     alive.add(cut.id)
     const before = base.cuts[cut.id] && known(base.cuts[cut.id])
     const shared = toShared(cut, ref)
@@ -155,6 +210,7 @@ function readMeta(fields: Record<string, unknown>): SharedMeta {
     fps: toFps(fields.fps),
     audioName: typeof fields.audioName === 'string' ? fields.audioName : null,
     audioDuration: typeof duration === 'number' ? duration : null,
+    audioKey: typeof fields.audioKey === 'string' ? fields.audioKey : null,
   }
 }
 
@@ -173,10 +229,11 @@ export function merge(
   ref: ImageRef,
 ): { project: Project; base: Base } {
   const nextBase: Base = { meta: base.meta, cuts: { ...base.cuts } }
-  const sentCuts = new Map(sent.cuts.map((c) => [c.id, c]))
-  const cuts = new Map(now.cuts.map((c) => [c.id, c]))
+  const sentCuts = new Map(toRows(sent.cuts).map((c) => [c.id, c]))
+  const cuts = new Map(toRows(now.cuts).map((c) => [c.id, c]))
   let { title, fps } = now
-  let changed = false
+  const touched = new Set<string>()
+  const restored: Cut[] = []
 
   for (const row of rows) {
     if (row.id === META_ID) {
@@ -196,7 +253,7 @@ export function merge(
       if (mine && sentCut) {
         removed.set(row.id, mine)
         cuts.delete(row.id)
-        changed = true
+        touched.add(row.id)
       }
       continue
     }
@@ -210,11 +267,12 @@ export function merge(
       // 送ったあとに手元で消したものは戻さない。次の送信で削除として届く
       if (sentCut) continue
       const kept = removed.get(row.id)
+      if (kept?.switches) restored.push(kept)
       // 控えのうち、まだ送れていない項目（送信中の画像など）は手元のものを残す。次の送信で相手にも届く
       const unsent = kept && toShared(kept, ref)
       const fields = present.filter((f) => !unsent || unsent[f] !== undefined)
       cuts.set(row.id, { ...(kept ?? newCut(row.id, 0)), ...toLocal(remote, fields) })
-      changed = true
+      touched.add(row.id)
       continue
     }
     if (!sentCut) continue
@@ -225,14 +283,17 @@ export function merge(
     )
     if (accept.length) {
       cuts.set(row.id, { ...mine, ...toLocal(remote, accept) })
-      changed = true
+      touched.add(row.id)
     }
   }
 
-  if (!changed && title === now.title && fps === now.fps) return { project: now, base: nextBase }
-  const nextCuts = changed
-    ? [...cuts.values()].sort((a, b) => a.start - b.start || a.id.localeCompare(b.id))
-    : now.cuts
+  // 復活したカットに、まだ送れていなかった切り替えがあれば戻す。次の送信で相手にも届く
+  for (const row of toRows(restored)) {
+    if (parseSwitchRow(row.id) && !nextBase.cuts[row.id] && !cuts.has(row.id)) cuts.set(row.id, row)
+  }
+
+  if (!touched.size && title === now.title && fps === now.fps) return { project: now, base: nextBase }
+  const nextCuts = touched.size ? fromRows(cuts, touched, now.cuts) : now.cuts
   return { project: { ...now, title, fps, cuts: nextCuts }, base: nextBase }
 }
 

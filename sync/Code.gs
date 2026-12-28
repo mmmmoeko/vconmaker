@@ -5,7 +5,7 @@
  * ここには作品の中身を置かない。案件ごとに専用のスプレッドシートを自動で作り、
  * 案件の名前・スプレッドシートの ID・招待の鍵だけをスクリプト プロパティに控える。
  *
- * 画像は案件ごとのドライブのフォルダに置き、シートには目印（中身から作った文字列）だけを書く。
+ * 画像と楽曲（分割したもの）は案件ごとのドライブのフォルダに置き、シートには目印（中身から作った文字列）だけを書く。
  *
  * 案件 ＝ スプレッドシート1つ。作品 ＝ その中のシート1枚（シート名は p_作品ID）。
  *   A列 data … 1行ぶんの JSON（最初の __meta__ が作品名と fps、以降がカット）
@@ -24,10 +24,10 @@ var ADMIN_TOKEN = '';
 var CASE_PREFIX = 'case_';
 var PREFIX = 'p_';
 var META_ID = '__meta__';
-var META_FIELDS = ['title', 'fps', 'audioName', 'audioDuration'];
+var META_FIELDS = ['title', 'fps', 'audioName', 'audioDuration', 'audioKey'];
 var CUT_FIELDS = ['start', 'text', 'note', 'bgColor', 'textColor', 'bgImage', 'refs'];
 var IMAGE_SHEET = 'images';
-var IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp'];
+var IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'application/octet-stream']; // 最後は分割した楽曲
 var IMAGE_LIMIT = 12 * 1024 * 1024; // base64 の文字数
 var PRESENCE_MS = 40 * 1000;
 var CELL_LIMIT = 49000; // シートの上限は1セル5万文字
@@ -126,7 +126,7 @@ function randomKey() {
   return Utilities.getUuid().replace(/-/g, '');
 }
 
-/* ---------- 画像 ---------- */
+/* ---------- 画像と楽曲 ---------- */
 
 function findImage(book, hash) {
   var sheet = book.getSheetByName(IMAGE_SHEET);
@@ -264,6 +264,7 @@ function syncProject(book, body) {
     }).concat(missing),
     conflicts: conflicts,
     images: true, // 画像の共有に対応している版
+    audio: true, // 楽曲の共有に対応している版
     members: updatePresence(id, client, body.cutId)
   };
 }

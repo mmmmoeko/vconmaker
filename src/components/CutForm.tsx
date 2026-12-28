@@ -1,71 +1,34 @@
 import { useRef } from 'react'
-import { DEFAULT_BG_COLOR, DEFAULT_TEXT_COLOR, MAX_REFS, type Cut, type RefImage } from '../types'
+import { DEFAULT_BG_COLOR, DEFAULT_TEXT_COLOR, MAX_REFS, type Cut, type CutContent, type Fps, type RefImage } from '../types'
 import { useProjectStore } from '../store/projectStore'
 import { fileToResizedDataUrl } from '../lib/image'
 import { useResolvedImage } from '../lib/sharedImages'
+import SwitchList from './SwitchList'
 
-export default function CutForm({ cut, number }: { cut: Cut; number: number }) {
+export default function CutForm({ cut, number, end, fps }: { cut: Cut; number: number; end: number; fps: Fps }) {
   const updateCut = useProjectStore((s) => s.updateCut)
-  const toast = useProjectStore((s) => s.toast)
-  const bgInputRef = useRef<HTMLInputElement>(null)
-
-  async function toDataUrl(file: File): Promise<string | null> {
-    try {
-      return await fileToResizedDataUrl(file)
-    } catch (e) {
-      toast('error', e instanceof Error ? e.message : `${file.name} を読み込めませんでした`)
-      return null
-    }
-  }
-
-  function setRef(index: number, patch: Partial<RefImage> | null) {
-    const refs = [...cut.refs]
-    if (patch === null) refs.splice(index, 1)
-    else if (refs[index]) refs[index] = { ...refs[index], ...patch }
-    else refs.push({ src: patch.src ?? '', caption: patch.caption ?? '' })
-    updateCut(cut.id, { refs: refs.slice(0, MAX_REFS) })
-  }
+  const copyPrevious = useProjectStore((s) => s.copyPrevious)
+  const update = (patch: Partial<CutContent>) => updateCut(cut.id, patch)
+  const common = { cut, number, end, fps }
+  const empty = !cut.text && !cut.note && !cut.bgImage && cut.refs.length === 0
 
   return (
     <div className="fade-in space-y-3 border-t border-line bg-surface px-3 py-3">
+      {number > 1 && (
+        <button
+          type="button"
+          className="btn text-[11px]"
+          onClick={() => {
+            if (empty || window.confirm('このカットの内容を、前のカットの内容で置き換えますか？')) copyPrevious(cut.id)
+          }}
+        >
+          前のカットの内容を使う
+        </button>
+      )}
+
       <Field label="背景">
-        <div className="flex flex-wrap items-center gap-2">
-          <ColorInput
-            label="背景色"
-            value={cut.bgColor}
-            fallback={DEFAULT_BG_COLOR}
-            onChange={(v) => updateCut(cut.id, { bgColor: v })}
-          />
-          {cut.bgImage ? (
-            <div className="flex items-center gap-1.5">
-              <Picture src={cut.bgImage} className="h-9 w-16 rounded border border-line object-cover" />
-              <button
-                type="button"
-                onClick={() => updateCut(cut.id, { bgImage: undefined })}
-                className="text-[11px] text-muted underline underline-offset-2 hover:text-ink"
-              >
-                背景画像を外す
-              </button>
-            </div>
-          ) : (
-            <button type="button" onClick={() => bgInputRef.current?.click()} className="btn text-[11px]">
-              背景画像を選ぶ
-            </button>
-          )}
-          <input
-            ref={bgInputRef}
-            type="file"
-            accept="image/*"
-            className="hidden"
-            onChange={async (e) => {
-              const file = e.target.files?.[0]
-              e.target.value = ''
-              if (!file) return
-              const src = await toDataUrl(file)
-              if (src) updateCut(cut.id, { bgImage: src })
-            }}
-          />
-        </div>
+        <BgEditor value={cut} onChange={update} />
+        <SwitchList {...common} kind="bg" editor={(props) => <BgEditor {...props} />} />
       </Field>
 
       <Field label="文字色">
@@ -73,28 +36,104 @@ export default function CutForm({ cut, number }: { cut: Cut; number: number }) {
           label="メイン文字の色"
           value={cut.textColor}
           fallback={DEFAULT_TEXT_COLOR}
-          onChange={(v) => updateCut(cut.id, { textColor: v })}
+          onChange={(v) => update({ textColor: v })}
         />
       </Field>
 
       <Field label={`reference（最大 ${MAX_REFS} 枚）`}>
-        <div className="grid grid-cols-2 gap-2">
-          {Array.from({ length: MAX_REFS }, (_, i) => (
-            <RefSlot
-              key={i}
-              index={i}
-              cutNumber={number}
-              value={cut.refs[i]}
-              onPick={async (file) => {
-                const src = await toDataUrl(file)
-                if (src) setRef(i, { src })
-              }}
-              onCaption={(caption) => setRef(i, { caption })}
-              onRemove={() => setRef(i, null)}
-            />
-          ))}
-        </div>
+        <RefsEditor value={cut} onChange={update} label={`カット ${number}`} />
+        <SwitchList {...common} kind="refs" editor={(props) => <RefsEditor {...props} />} />
       </Field>
+    </div>
+  )
+}
+
+type EditorProps = { value: Partial<CutContent>; onChange: (patch: Partial<CutContent>) => void }
+
+async function toDataUrl(file: File): Promise<string | null> {
+  try {
+    return await fileToResizedDataUrl(file)
+  } catch (e) {
+    useProjectStore
+      .getState()
+      .toast('error', e instanceof Error ? e.message : `${file.name} を読み込めませんでした`)
+    return null
+  }
+}
+
+function BgEditor({ value, onChange }: EditorProps) {
+  const inputRef = useRef<HTMLInputElement>(null)
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      <ColorInput
+        label="背景色"
+        value={value.bgColor ?? ''}
+        fallback={DEFAULT_BG_COLOR}
+        onChange={(v) => onChange({ bgColor: v })}
+      />
+      {value.bgImage ? (
+        <div className="flex items-center gap-1.5">
+          <Picture src={value.bgImage} className="h-9 w-16 rounded border border-line object-cover" />
+          <button
+            type="button"
+            onClick={() => onChange({ bgImage: undefined })}
+            className="text-[11px] text-muted underline underline-offset-2 hover:text-ink"
+          >
+            背景画像を外す
+          </button>
+        </div>
+      ) : (
+        <button type="button" onClick={() => inputRef.current?.click()} className="btn text-[11px]">
+          背景画像を選ぶ
+        </button>
+      )}
+      <input
+        ref={inputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={async (e) => {
+          const file = e.target.files?.[0]
+          e.target.value = ''
+          if (!file) return
+          const src = await toDataUrl(file)
+          if (src) onChange({ bgImage: src })
+        }}
+      />
+    </div>
+  )
+}
+
+function RefsEditor({ value, onChange, label }: EditorProps & { label: string }) {
+  const refs = value.refs ?? []
+  // 画像の縮小を待つあいだに他の欄が変わっても、古い内容で上書きしない
+  const latest = useRef(refs)
+  latest.current = refs
+
+  function setRef(index: number, patch: Partial<RefImage> | null) {
+    const next = [...latest.current]
+    if (patch === null) next.splice(index, 1)
+    else if (next[index]) next[index] = { ...next[index], ...patch }
+    else next.push({ src: patch.src ?? '', caption: patch.caption ?? '' })
+    onChange({ refs: next.slice(0, MAX_REFS) })
+  }
+
+  return (
+    <div className="grid grid-cols-2 gap-2">
+      {Array.from({ length: MAX_REFS }, (_, i) => (
+        <RefSlot
+          key={i}
+          index={i}
+          label={label}
+          value={refs[i]}
+          onPick={async (file) => {
+            const src = await toDataUrl(file)
+            if (src) setRef(i, { src })
+          }}
+          onCaption={(caption) => setRef(i, { caption })}
+          onRemove={() => setRef(i, null)}
+        />
+      ))}
     </div>
   )
 }
@@ -117,7 +156,7 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   )
 }
 
-function ColorInput({
+export function ColorInput({
   label,
   value,
   fallback,
@@ -158,14 +197,14 @@ function ColorInput({
 
 function RefSlot({
   index,
-  cutNumber,
+  label,
   value,
   onPick,
   onCaption,
   onRemove,
 }: {
   index: number
-  cutNumber: number
+  label: string
   value: RefImage | undefined
   onPick: (file: File) => void
   onCaption: (caption: string) => void
@@ -182,7 +221,7 @@ function RefSlot({
             type="button"
             onClick={onRemove}
             className="ml-auto text-muted hover:text-danger"
-            aria-label={`カット ${cutNumber} の reference ${index + 1} を外す`}
+            aria-label={`${label} の reference ${index + 1} を外す`}
             title="外す"
           >
             ✕
@@ -227,7 +266,7 @@ function RefSlot({
         onChange={(e) => onCaption(e.target.value)}
         disabled={!value}
         placeholder="説明テキスト"
-        aria-label={`カット ${cutNumber} の reference ${index + 1} の説明`}
+        aria-label={`${label} の reference ${index + 1} の説明`}
         className="field mt-1 w-full px-1.5 py-1 text-[11px] disabled:bg-subtle disabled:opacity-60"
       />
     </div>

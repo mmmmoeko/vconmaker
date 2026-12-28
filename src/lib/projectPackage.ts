@@ -1,6 +1,7 @@
 import { unzip, zip, type Unzipped, type Zippable } from 'fflate'
-import type { Cut, Project } from '../types'
+import type { Cut, CutContent, Project } from '../types'
 import { resolveImage } from './sharedImages'
+import { mapImages } from './switches'
 import { download, normalizeProject, safeFileName, scriptCsvBlob } from './projectFile'
 
 /**
@@ -23,12 +24,12 @@ const IMAGE_DIR = 'images'
 const AUDIO_DIR = 'audio'
 
 // すでに圧縮済みのものを deflate にかけても時間の無駄なので、無圧縮で格納する
-const STORE = { level: 0 } as const
-const DEFLATE = { level: 6 } as const
+export const STORE = { level: 0 } as const
+export const DEFLATE = { level: 6 } as const
 
 type DataUrlParts = { bytes: Uint8Array; ext: string }
 
-function parseDataUrl(dataUrl: string): DataUrlParts | null {
+export function parseDataUrl(dataUrl: string): DataUrlParts | null {
   const match = /^data:([^;,]+)(;base64)?,(.*)$/s.exec(dataUrl)
   if (!match) return null
   const [, mime, isBase64, payload] = match
@@ -58,7 +59,7 @@ function bytesToDataUrl(bytes: Uint8Array, fileName: string): string {
   return `data:${mime};base64,${btoa(binary)}`
 }
 
-function zipAsync(files: Zippable): Promise<Uint8Array> {
+export function zipAsync(files: Zippable): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
     zip(files, {}, (err, data) => (err ? reject(err) : resolve(data)))
   })
@@ -80,8 +81,8 @@ export async function exportProjectPackage(
   const cuts: Cut[] = project.cuts.map((cut, cutIndex) => {
     const no = String(cutIndex + 1).padStart(2, '0')
 
-    const extract = (source: string | undefined, name: string): string | undefined => {
-      const dataUrl = source && resolveImage(source)
+    const extract = (source: string, name: string): string | undefined => {
+      const dataUrl = resolveImage(source)
       if (!dataUrl) return undefined
       const parsed = parseDataUrl(dataUrl)
       // data URL でないものはそのまま通す（すでにパス参照の場合など）
@@ -93,11 +94,11 @@ export async function exportProjectPackage(
 
     return {
       ...cut,
-      bgImage: extract(cut.bgImage, 'bg'),
-      refs: cut.refs.flatMap((ref, refIndex) => {
-        const src = extract(ref.src, `ref${refIndex + 1}`)
-        return src ? [{ ...ref, src }] : []
-      }),
+      ...mapImages(cut, extract),
+      switches: cut.switches?.map((s, i) => ({
+        ...s,
+        value: mapImages(s.value, (src, name) => extract(src, `sw${i + 1}-${name}`)),
+      })),
     }
   })
 
@@ -136,13 +137,12 @@ export async function readProjectPackage(file: File): Promise<ImportedPackage> {
   }
 
   if (typeof raw === 'object' && raw !== null && Array.isArray((raw as { cuts?: unknown }).cuts)) {
-    const cuts = (raw as { cuts: Record<string, unknown>[] }).cuts
-    for (const cut of cuts) {
-      if (cut.bgImage) cut.bgImage = resolve(cut.bgImage)
-      if (Array.isArray(cut.refs)) {
-        cut.refs = (cut.refs as Record<string, unknown>[])
-          .map((ref) => ({ ...ref, src: resolve(ref.src) }))
-          .filter((ref) => typeof ref.src === 'string')
+    for (const cut of (raw as { cuts: Cut[] }).cuts) {
+      const contents: Partial<CutContent>[] = [cut]
+      if (Array.isArray(cut.switches)) contents.push(...cut.switches.map((s) => s?.value ?? {}))
+      for (const c of contents) {
+        if (c.refs && !Array.isArray(c.refs)) delete c.refs
+        Object.assign(c, mapImages(c, resolve))
       }
     }
   }

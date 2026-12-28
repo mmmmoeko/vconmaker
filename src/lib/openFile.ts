@@ -3,6 +3,7 @@ import { parseProjectFile } from './projectFile'
 import { readProjectPackage } from './projectPackage'
 import { useWorkspace } from '../store/persistence'
 import { openImported } from '../store/workspace'
+import { replacesSharedAudio } from '../share/session'
 
 const AUDIO_EXT = /\.(mp3|wav|m4a|aac|ogg|oga|flac|aiff?)$/i
 
@@ -28,8 +29,10 @@ export async function openAnyFile(file: File): Promise<void> {
 
   if (isAudioFile(file)) {
     // 一覧に楽曲を落としたら、その曲で新しく作るところから始める
-    if (useWorkspace.getState().open) await store.loadAudioFile(file)
-    else useWorkspace.setState({ draft: { audio: file } })
+    if (!useWorkspace.getState().open) useWorkspace.setState({ draft: { audio: file } })
+    else if (!replacesSharedAudio() || window.confirm(`「${file.name}」に替えると、共有している全員の楽曲が替わります。替えますか？`)) {
+      await store.loadAudioFile(file)
+    }
     return
   }
 
